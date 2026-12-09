@@ -1,0 +1,19 @@
+node_modules/
+*.local
+# Firebase local files
+.firebase/
+firebase-debug.log
+firestore-debug.log
+*.log
+
+# Emulator backup data
+emulator-data/
+
+
+# Environment variables
+#.env.*
+
+#!.env.example
+
+# Firebase local secrets
+#.secret.local
