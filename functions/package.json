@@ -2,7 +2,10 @@
   "name": "functions",
   "description": "Cloud Functions for Firebase",
   "scripts": {
+    "emulators": "firebase emulators:start --only auth,functions,firestore",
     "lint": "eslint .",
+    "test": "node --test test/*.test.js",
+    "test:emulator": "node test/notifications.emulator.js",
     "serve": "firebase emulators:start --only functions",
     "shell": "firebase functions:shell",
     "start": "npm run shell",

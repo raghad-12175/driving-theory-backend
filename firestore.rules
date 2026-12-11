@@ -1,18 +1,83 @@
-rules_version='2'
+rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function ownsCandidate(candidateId) {
+      return signedIn() && request.auth.uid == candidateId;
+    }
+
+    function ownsSession(sessionId) {
+      return signedIn() &&
+        get(/databases/$(database)/documents/examSessions/$(sessionId))
+          .data.candidateId == request.auth.uid;
+    }
+
+    function isStaff() {
+      return signedIn() &&
+        request.auth.token.role in ['examiner', 'admin'];
+    }
+
+    // Public exam discovery. All writes remain server-only.
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /exams/{examId} {
+      allow read: if true;
+      allow write: if false;
+
+      match /questions/{questionId} {
+        allow read: if true;
+        allow write: if false;
+      }
+
+      match /answerKeys/{questionId} {
+        allow read, write: if false;
+      }
+    }
+
+    match /candidates/{candidateId} {
+      allow read: if ownsCandidate(candidateId) || isStaff();
+      allow write: if false;
+    }
+
+    match /examAttempts/{attemptId} {
+      allow read: if signedIn() &&
+        resource.data.candidateId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /examSessions/{sessionId} {
+      allow read: if isStaff() || (signedIn() &&
+        resource.data.candidateId == request.auth.uid);
+      allow write: if false;
+
+      match /answers/{questionId} {
+        allow read: if ownsSession(sessionId);
+        allow write: if false;
+      }
+    }
+
+    match /examinerNotifications/{examinerId} {
+      allow read, write: if false;
+
+      match /notifications/{notificationId} {
+        allow read: if signedIn() &&
+          request.auth.token.role in ['examiner', 'admin'] &&
+          (request.auth.uid == examinerId ||
+            request.auth.token.role == 'admin');
+        allow write: if false;
+      }
+    }
+
+    // Keep every unlisted collection private by default.
     match /{document=**} {
-      // This rule allows anyone with your database reference to view, edit,
-      // and delete all data in your database. It is useful for getting
-      // started, but it is configured to expire after 30 days because it
-      // leaves your app open to attackers. At that time, all client
-      // requests to your database will be denied.
-      //
-      // Make sure to write security rules for your app before that time, or
-      // else all client requests to your database will be denied until you
-      // update your rules.
-      allow read, write: if request.time < timestamp.date(2027, 1, 8);
+      allow read, write: if false;
     }
   }
 }

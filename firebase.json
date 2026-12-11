@@ -12,8 +12,11 @@
     "functions": {
       "port": 5001
     },
+    "auth": {
+      "port": 9099
+    },
     "firestore": {
-      "port": 8080
+      "port": 8081
     },
     "tasks": {
       "port": 9499

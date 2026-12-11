@@ -1,0 +1,29 @@
+{
+    "functions":  {
+                      "source":  "functions"
+                  },
+    "firestore":  {
+                      "database":  "(default)",
+                      "location":  "eur3",
+                      "rules":  "firestore.rules",
+                      "indexes":  "firestore.indexes.json"
+                  },
+    "emulators":  {
+                      "functions":  {
+                                        "port":  5101
+                                    },
+                      "singleProjectMode":  true,
+                      "firestore":  {
+                                        "port":  8181
+                                    },
+                      "hub":  {
+                                  "port":  4411
+                              },
+                      "auth":  {
+                                   "port":  9199
+                               },
+                      "ui":  {
+                                 "enabled":  false
+                             }
+                  }
+}
