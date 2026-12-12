@@ -1,3 +1,4 @@
+
 {
   "functions": {
     "source": "functions"
@@ -20,6 +21,9 @@
     },
     "tasks": {
       "port": 9499
+    },
+    "pubsub": {
+      "port": 8085
     },
     "ui": {
       "enabled": true

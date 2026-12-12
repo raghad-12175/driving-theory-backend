@@ -4,7 +4,7 @@ const {db, FieldValue} = require("../../config/firebase");
 const {calculateScore} = require("../../shared/scoring");
 const {Timestamp} = require("firebase-admin/firestore");
 const {calculateTimeTakenSeconds} = require("../../shared/examDuration");
-const {withAuth, withExaminer} = require("../../shared/auth");
+const {withAuth} = require("../../shared/auth");
 const {notificationData, notificationReference} =
   require("../../shared/examNotifications");
 
@@ -70,9 +70,14 @@ const startExam = onRequest(withAuth(async (request, response) => {
 
       const durationMinutes = examDoc.data().durationMinutes;
       const questions = await transaction.get(
-          examRef.collection("questions"),
-      );
-      const startedAt = new Date();
+    examRef.collection("questions"),
+);
+
+if (questions.empty) {
+  return {error: "Cannot start an exam without questions."};
+}
+
+const startedAt = new Date();
       const deadline = new Date(
           startedAt.getTime() + durationMinutes * 60 * 1000,
       );
@@ -560,7 +565,7 @@ function monitoringSession(sessionId, session, candidate, exam) {
   };
 }
 
-const getExamMonitoringSessions = onRequest(withExaminer(
+const getExamMonitoringSessions = onRequest(
     async (request, response) => {
       if (request.method !== "GET") {
         return response.status(405).json({
@@ -612,9 +617,24 @@ const getExamMonitoringSessions = onRequest(withExaminer(
         });
       }
     },
-));
+);
+async function getMonitoringAnswers(sessionRef) {
+  const snapshot = await sessionRef.collection("answers")
+      .orderBy("answeredAt")
+      .get();
 
-const getExamMonitoringSession = onRequest(withExaminer(
+  return snapshot.docs.map((doc) => {
+    const data = doc.data();
+
+    return {
+      questionId: doc.id,
+      answer: data.answer,
+      answeredAt: data.answeredAt ?
+        data.answeredAt.toDate().toISOString() : null,
+    };
+  });
+}
+const getExamMonitoringSession = onRequest(
     async (request, response) => {
       if (request.method !== "GET") {
         return response.status(405).json({
@@ -639,16 +659,23 @@ const getExamMonitoringSession = onRequest(withExaminer(
           });
         }
         const session = sessionDoc.data();
-        const [candidateDoc, examDoc] = await Promise.all([
-          db.collection("candidates").doc(session.candidateId).get(),
-          db.collection("exams").doc(session.examId).get(),
-        ]);
-        return response.status(200).json({
-          success: true,
-          session: monitoringSession(sessionDoc.id, session,
-              candidateDoc.exists ? candidateDoc.data() : {},
-              examDoc.exists ? examDoc.data() : {}),
-        });
+      const [candidateDoc, examDoc, answers] = await Promise.all([
+  db.collection("candidates").doc(session.candidateId).get(),
+  db.collection("exams").doc(session.examId).get(),
+  getMonitoringAnswers(sessionDoc.ref),
+]);
+       return response.status(200).json({
+  success: true,
+  session: {
+    ...monitoringSession(
+        sessionDoc.id,
+        session,
+        candidateDoc.exists ? candidateDoc.data() : {},
+        examDoc.exists ? examDoc.data() : {},
+    ),
+    answers,
+  },
+});
       } catch (error) {
         console.error("Get Exam Monitoring Session Error:", error);
         return response.status(500).json({
@@ -657,7 +684,7 @@ const getExamMonitoringSession = onRequest(withExaminer(
         });
       }
     },
-));
+);
 
 const autoFinishExpiredExams = onSchedule(
     "every 1 minutes",
