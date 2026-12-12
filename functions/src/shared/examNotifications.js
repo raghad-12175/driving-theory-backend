@@ -1,17 +1,23 @@
 const {FieldValue} = require("../config/firebase");
 
 /**
- * Return a stable notification reference for one event on one session.
+ * Return a stable notification reference scoped to the exam.
  * @param {Object} db Firestore Admin client.
- * @param {Object} exam Exam document data.
+ * @param {string} examId Exam document ID.
  * @param {string} sessionId Exam session ID.
  * @param {string} type Notification event type.
- * @return {?Object} Notification document reference, or null if unassigned.
+ * @return {?Object} Notification reference, or null for an invalid exam ID.
  */
-function notificationReference(db, exam, sessionId, type) {
-  if (!exam.examinerId) return null;
+function notificationReference(db, examId, sessionId, type) {
+  if (
+    typeof examId !== "string" ||
+    !examId ||
+    examId.trim() !== examId ||
+    examId.length > 128 ||
+    examId.includes("/")
+  ) return null;
   const notificationId = `${sessionId}_${type}`;
-  return db.collection("examinerNotifications").doc(exam.examinerId)
+  return db.collection("examNotifications").doc(examId)
       .collection("notifications").doc(notificationId);
 }
 
@@ -23,7 +29,6 @@ function notificationReference(db, exam, sessionId, type) {
 function notificationData(values) {
   const {
     notificationId,
-    examinerId,
     candidateId,
     candidateName,
     examId,
@@ -44,7 +49,6 @@ function notificationData(values) {
     `A candidate ${title.toLowerCase()}.`;
   const result = {
     notificationId,
-    examinerId,
     candidateId,
     examId,
     sessionId,

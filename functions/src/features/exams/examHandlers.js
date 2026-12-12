@@ -2,9 +2,27 @@
 const {onRequest} = require("firebase-functions/v2/https");
 const {db, FieldValue} = require("../../config/firebase");
 
-// Internal identifier for the shared Examiner Dashboard.
-// It is NOT a Firebase user ID and requires no login.
-const DASHBOARD_ID = "dashboard";
+/**
+ * Parse an ISO calendar date into a UTC day range.
+ * @param {string} value Date in YYYY-MM-DD format.
+ * @return {?{start: Date, end: Date}} Inclusive start and exclusive end.
+ */
+function parseExamDateRange(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null;
+  }
+
+  const start = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(start.getTime()) ||
+      start.toISOString().slice(0, 10) !== value) {
+    return null;
+  }
+
+  return {
+    start,
+    end: new Date(start.getTime() + 24 * 60 * 60 * 1000),
+  };
+}
 
 const createExam = onRequest(async (request, response) => {
   if (request.method !== "POST") {
@@ -89,7 +107,6 @@ const createExam = onRequest(async (request, response) => {
       examDate: new Date(examDate),
       durationMinutes,
       showFinalScore,
-      examinerId: DASHBOARD_ID,
       createdAt: FieldValue.serverTimestamp(),
     };
 
@@ -101,6 +118,12 @@ const createExam = onRequest(async (request, response) => {
       examId: examRef.id,
     });
   } catch (error) {
+    if (error.status) {
+      return response.status(error.status).json({
+        success: false,
+        message: error.message,
+      });
+    }
     console.error("Create Exam Error:", error);
 
     return response.status(500).json({
@@ -120,18 +143,40 @@ const getExams = onRequest(async (request, response) => {
 
   try {
     const categoryId = request.query.categoryId;
+    const examDate = request.query.examDate;
     let query = db.collection("exams");
 
-    if (categoryId) {
+    if (categoryId !== undefined &&
+        (typeof categoryId !== "string" || !categoryId.trim())) {
+      return response.status(400).json({
+        success: false,
+        message: "Category ID must be a non-empty string.",
+      });
+    }
+
+    if (categoryId !== undefined) {
       query = query.where("categoryId", "==", categoryId);
+    }
+
+    if (examDate !== undefined) {
+      const dateRange = parseExamDateRange(examDate);
+      if (!dateRange) {
+        return response.status(400).json({
+          success: false,
+          message: "Exam date must be a valid YYYY-MM-DD date.",
+        });
+      }
+      query = query.where("examDate", ">=", dateRange.start)
+          .where("examDate", "<", dateRange.end);
     }
 
     const snapshot = await query.get();
 
-    const exams = snapshot.docs.map((doc) => ({
-      id: doc.id,
-      ...doc.data(),
-    }));
+    const exams = snapshot.docs.map((doc) => {
+      const data = doc.data();
+      delete data.examinerId;
+      return {id: doc.id, ...data};
+    });
 
     return response.status(200).json({
       success: true,
@@ -187,6 +232,10 @@ const updateExam = onRequest(async (request, response) => {
     }
 
     const updates = {};
+    if (Object.prototype.hasOwnProperty.call(
+        examDoc.data(), "examinerId")) {
+      updates.examinerId = FieldValue.delete();
+    }
 
     if (title !== undefined) {
       if (
@@ -282,6 +331,12 @@ const updateExam = onRequest(async (request, response) => {
       message: "Exam updated successfully.",
     });
   } catch (error) {
+    if (error.status) {
+      return response.status(error.status).json({
+        success: false,
+        message: error.message,
+      });
+    }
     console.error("Update Exam Error:", error);
 
     return response.status(500).json({

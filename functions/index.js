@@ -40,6 +40,7 @@ exports.startExam = sessionHandlers.startExam;
 exports.submitAnswer = sessionHandlers.submitAnswer;
 exports.finishExam = sessionHandlers.finishExam;
 exports.leaveExam = sessionHandlers.leaveExam;
+exports.getMyExamResult = sessionHandlers.getMyExamResult;
 exports.getExamMonitoringSessions =
   sessionHandlers.getExamMonitoringSessions;
 exports.getExamMonitoringSession =

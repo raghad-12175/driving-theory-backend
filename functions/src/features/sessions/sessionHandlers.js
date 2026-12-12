@@ -1,14 +1,14 @@
 const {onRequest} = require("firebase-functions/v2/https");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 const {db, FieldValue} = require("../../config/firebase");
-const {calculateScore} = require("../../shared/scoring");
+const {calculateScoreInTransaction} = require("../../shared/scoring");
 const {Timestamp} = require("firebase-admin/firestore");
 const {calculateTimeTakenSeconds} = require("../../shared/examDuration");
-const {withAuth} = require("../../shared/auth");
+const {withCandidate} = require("../../shared/auth");
 const {notificationData, notificationReference} =
   require("../../shared/examNotifications");
 
-const startExam = onRequest(withAuth(async (request, response) => {
+const startExam = onRequest(withCandidate(async (request, response) => {
   if (request.method !== "POST") {
     return response.status(405).json({
       success: false,
@@ -20,84 +20,89 @@ const startExam = onRequest(withAuth(async (request, response) => {
     const {examId} = request.body || {};
     const candidateId = request.auth.uid;
 
-    if (!examId) {
+    if (typeof examId !== "string" || !examId.trim()) {
       return response.status(400).json({
         success: false,
         message: "Exam ID is required.",
       });
     }
+    const validatedExamId = examId.trim();
 
-    const examRef = db.collection("exams").doc(examId);
-    const candidateRef = db.collection("candidates").doc(candidateId);
-    const [examDoc, candidateDoc] = await Promise.all([
-      examRef.get(),
-      candidateRef.get(),
-    ]);
-
-    if (!examDoc.exists) {
-      return response.status(404).json({
-        success: false,
-        message: "Exam not found.",
-      });
-    }
-
-    if (!candidateDoc.exists) {
-      return response.status(404).json({
-        success: false,
-        message: "Candidate not found.",
-      });
-    }
-
+    const examRef = db.collection("exams").doc(validatedExamId);
     const attemptRef = db.collection("examAttempts")
-        .doc(`${examId}_${candidateId}`);
+        .doc(`${validatedExamId}_${candidateId}`);
+    const capacityRef = db.collection("examCapacity").doc(validatedExamId);
     const sessionRef = db.collection("examSessions").doc();
 
     const result = await db.runTransaction(async (transaction) => {
-      const attemptDoc = await transaction.get(attemptRef);
+      const [attemptDoc, examDoc] = await Promise.all([
+        transaction.get(attemptRef),
+        transaction.get(examRef),
+      ]);
+      await transaction.get(capacityRef);
+
+      if (!examDoc.exists) {
+        return {error: "Exam not found.", status: 404};
+      }
 
       if (attemptDoc.exists) {
-        return {error: "You have already attempted this exam."};
+        return {error: "You have already attempted this exam.", status: 400};
       }
 
       const sessionsQuery = db.collection("examSessions")
-          .where("examId", "==", examId)
+          .where("examId", "==", validatedExamId)
           .where("status", "==", "active");
       const sessionsSnapshot = await transaction.get(sessionsQuery);
 
       if (sessionsSnapshot.size >= 2) {
-        return {error: "Exam is full. Maximum 2 candidates allowed."};
+        return {
+          error: "Exam is full. Maximum 2 candidates allowed.",
+          status: 400,
+        };
       }
 
-      const durationMinutes = examDoc.data().durationMinutes;
+      const exam = examDoc.data();
+      const durationMinutes = exam.durationMinutes;
+      if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
+        return {error: "Exam duration is invalid.", status: 400};
+      }
       const questions = await transaction.get(
-    examRef.collection("questions"),
-);
-
-if (questions.empty) {
-  return {error: "Cannot start an exam without questions."};
-}
-
-const startedAt = new Date();
-      const deadline = new Date(
-          startedAt.getTime() + durationMinutes * 60 * 1000,
+          examRef.collection("questions"),
       );
 
+      if (questions.empty) {
+        return {
+          error: "Cannot start an exam without questions.",
+          status: 400,
+        };
+      }
+
+      const startedAt = Timestamp.now();
+      const deadline = new Date(
+          startedAt.toMillis() + durationMinutes * 60 * 1000,
+      );
+
+      transaction.set(capacityRef, {
+        activeCount: sessionsSnapshot.size + 1,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
       transaction.create(attemptRef, {
-        examId,
+        examId: validatedExamId,
         candidateId,
-        startedAt: FieldValue.serverTimestamp(),
+        startedAt,
         status: "inProgress",
       });
 
       transaction.create(sessionRef, {
-        examId,
+        examId: validatedExamId,
         candidateId,
         status: "active",
         currentQuestion: 1,
+        lastAnsweredQuestionId: null,
         answeredCount: 0,
         totalQuestions: questions.size,
-        startedAt: FieldValue.serverTimestamp(),
-        deadline: deadline,
+        startedAt,
+        deadline: Timestamp.fromDate(deadline),
         lastActivityAt: FieldValue.serverTimestamp(),
       });
 
@@ -108,7 +113,7 @@ const startedAt = new Date();
     });
 
     if (result.error) {
-      return response.status(400).json({
+      return response.status(result.status || 400).json({
         success: false,
         message: result.error,
       });
@@ -129,7 +134,189 @@ const startedAt = new Date();
   }
 }));
 
-const submitAnswer = onRequest(withAuth(async (request, response) => {
+/**
+ * Get the Firestore REST documents API base for user-authorized writes.
+ * @return {string} Documents API URL.
+ */
+function firestoreDocumentsUrl() {
+  const firebaseConfig = process.env.FIREBASE_CONFIG ?
+    JSON.parse(process.env.FIREBASE_CONFIG) : {};
+  const projectId = process.env.GCLOUD_PROJECT ||
+    process.env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId;
+  if (!projectId) throw new Error("Firebase project ID is not configured.");
+
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST;
+  const apiRoot = emulatorHost ?
+    `http://${emulatorHost}/v1` : "https://firestore.googleapis.com/v1";
+  return `${apiRoot}/projects/${encodeURIComponent(projectId)}` +
+    "/databases/(default)/documents";
+}
+
+/**
+ * Make a Firestore REST request using the Candidate's verified ID token.
+ * @param {string} url Firestore REST URL.
+ * @param {string} idToken Verified Firebase ID token.
+ * @param {string} method HTTP method.
+ * @param {?Object} body JSON request body.
+ * @return {Promise<{status: number, data: Object}>} REST response.
+ */
+async function firestoreRestRequest(url, idToken, method, body) {
+  const result = await fetch(url, {
+    method,
+    headers: {
+      "Authorization": `Bearer ${idToken}`,
+      "Content-Type": "application/json",
+    },
+    body: body === null ? undefined : JSON.stringify(body),
+  });
+  const text = await result.text();
+  return {
+    status: result.status,
+    data: text ? JSON.parse(text) : {},
+  };
+}
+
+/**
+ * Format a Firestore timestamp for REST update-time preconditions.
+ * @param {FirebaseFirestore.Timestamp} value Firestore timestamp.
+ * @return {string} RFC 3339 timestamp with nanosecond precision.
+ */
+function firestoreTimestamp(value) {
+  const date = new Date(value.seconds * 1000).toISOString().slice(0, 19);
+  return `${date}.${String(value.nanoseconds).padStart(9, "0")}Z`;
+}
+
+/**
+ * Submit an answer through Firestore rules so request.time enforces the
+ * deadline at atomic commit time, not only when a Function handler starts.
+ * @param {Object} request Authenticated Candidate request.
+ * @param {Object} input Submitted answer data.
+ * @return {Promise<Object>} Transaction outcome.
+ */
+async function submitAnswerWithRules(request, input) {
+  const documentsUrl = firestoreDocumentsUrl();
+  const documentNameRoot =
+    documentsUrl.slice(documentsUrl.indexOf("/projects/") + 1);
+  const idToken = request.idToken;
+  const sessionRef = db.collection("examSessions").doc(input.sessionId);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const sessionDoc = await sessionRef.get();
+    if (!sessionDoc.exists) return {error: "notFound"};
+
+    const session = sessionDoc.data();
+    if (session.candidateId !== request.auth.uid) {
+      return {error: "forbidden"};
+    }
+    if (session.status !== "active") return {error: "notActive"};
+    if (session.deadline &&
+        Timestamp.now().toMillis() >= session.deadline.toMillis()) {
+      return {error: "expired"};
+    }
+
+    const questionRef = db.collection("exams").doc(session.examId)
+        .collection("questions").doc(input.questionId);
+    const answerRef = sessionRef.collection("answers").doc(input.questionId);
+    const [questionDoc, answerDoc] = await Promise.all([
+      questionRef.get(),
+      answerRef.get(),
+    ]);
+    if (!questionDoc.exists) return {error: "questionNotFound"};
+
+    const answeredCount = (session.answeredCount || 0) +
+      (answerDoc.exists ? 0 : 1);
+    if (answeredCount > (session.totalQuestions || 0)) {
+      return {error: "invalidProgress"};
+    }
+    const questionOrder = questionDoc.data().order;
+    const currentQuestion = input.currentQuestion === undefined ?
+      (Number.isInteger(questionOrder) ? questionOrder :
+        session.currentQuestion) : input.currentQuestion;
+    if (!Number.isInteger(currentQuestion) || currentQuestion < 1) {
+      return {error: "invalidProgress"};
+    }
+
+    const sessionPath = `examSessions/${encodeURIComponent(input.sessionId)}`;
+    const answerPath = `${sessionPath}/answers/` +
+      encodeURIComponent(input.questionId);
+    const writes = [
+      {
+        update: {
+          name: `${documentNameRoot}/${answerPath}`,
+          fields: {
+            questionId: {stringValue: input.questionId},
+            answer: {booleanValue: input.answer},
+          },
+        },
+        updateMask: {fieldPaths: ["questionId", "answer"]},
+        updateTransforms: [{
+          fieldPath: "answeredAt",
+          setToServerValue: "REQUEST_TIME",
+        }],
+      },
+      {
+        update: {
+          name: `${documentNameRoot}/${sessionPath}`,
+          fields: {
+            answeredCount: {integerValue: String(answeredCount)},
+            currentQuestion: {integerValue: String(currentQuestion)},
+            lastAnsweredQuestionId: {stringValue: input.questionId},
+          },
+        },
+        updateMask: {
+          fieldPaths: [
+            "answeredCount",
+            "currentQuestion",
+            "lastAnsweredQuestionId",
+          ],
+        },
+        updateTransforms: [{
+          fieldPath: "lastActivityAt",
+          setToServerValue: "REQUEST_TIME",
+        }],
+        currentDocument: {
+          updateTime: firestoreTimestamp(sessionDoc.updateTime),
+        },
+      },
+    ];
+    if (answerDoc.exists) {
+      writes[0].currentDocument = {
+        updateTime: firestoreTimestamp(answerDoc.updateTime),
+      };
+    } else {
+      writes[0].currentDocument = {exists: false};
+    }
+
+    const committedAnswer = await firestoreRestRequest(
+        `${documentsUrl}:commit`, idToken, "POST", {writes});
+    if (committedAnswer.status === 200) return {};
+
+    const errorStatus = committedAnswer.data.error &&
+      committedAnswer.data.error.status;
+    if (committedAnswer.status === 403) {
+      const currentSession = await sessionRef.get();
+      if (currentSession.exists) {
+        const latest = currentSession.data();
+        if (latest.status !== "active") return {error: "notActive"};
+        if (latest.deadline &&
+            Timestamp.now().toMillis() >= latest.deadline.toMillis()) {
+          return {error: "expired"};
+        }
+      }
+      return {error: "forbidden"};
+    }
+    if (errorStatus === "FAILED_PRECONDITION" ||
+        errorStatus === "ABORTED" || committedAnswer.status === 409) {
+      continue;
+    }
+    throw new Error("The answer write could not be committed: " +
+      `${committedAnswer.status} ${errorStatus || "unknown"}: ` +
+      `${committedAnswer.data.error &&
+        committedAnswer.data.error.message || "no error detail"}`);
+  }
+  return {error: "conflict"};
+}
+
+const submitAnswer = onRequest(withCandidate(async (request, response) => {
   if (request.method !== "POST") {
     return response.status(405).json({
       success: false,
@@ -140,59 +327,13 @@ const submitAnswer = onRequest(withAuth(async (request, response) => {
   try {
     const {sessionId, questionId, answer, currentQuestion} = request.body || {};
 
-    if (!sessionId || !questionId || typeof answer !== "boolean") {
+    if (typeof sessionId !== "string" || !sessionId.trim() ||
+        typeof questionId !== "string" || !questionId.trim() ||
+        typeof answer !== "boolean") {
       return response.status(400).json({
         success: false,
         message: "Session ID, Question ID and a true/false answer " +
           "are required.",
-      });
-    }
-
-    const sessionRef = db.collection("examSessions").doc(sessionId);
-    const sessionDoc = await sessionRef.get();
-
-    if (!sessionDoc.exists) {
-      return response.status(404).json({
-        success: false,
-        message: "Exam session not found.",
-      });
-    }
-
-    const session = sessionDoc.data();
-
-    if (session.candidateId !== request.auth.uid) {
-      return response.status(403).json({
-        success: false,
-        message: "You are not authorized to access this exam session.",
-      });
-    }
-
-    if (session.status !== "active") {
-      return response.status(400).json({
-        success: false,
-        message: "This exam session is not active.",
-      });
-    }
-
-    const deadline = session.deadline.toDate();
-
-    if (new Date() >= deadline) {
-      return response.status(400).json({
-        success: false,
-        message: "Exam time has expired.",
-      });
-    }
-
-    const questionRef = db.collection("exams")
-        .doc(session.examId)
-        .collection("questions")
-        .doc(questionId);
-    const questionDoc = await questionRef.get();
-
-    if (!questionDoc.exists) {
-      return response.status(404).json({
-        success: false,
-        message: "Question not found in this exam.",
       });
     }
 
@@ -204,32 +345,56 @@ const submitAnswer = onRequest(withAuth(async (request, response) => {
       });
     }
 
-    const answerRef = sessionRef.collection("answers").doc(questionId);
-    await db.runTransaction(async (transaction) => {
-      const [existingAnswer, currentSession] = await Promise.all([
-        transaction.get(answerRef),
-        transaction.get(sessionRef),
-      ]);
-      if (!currentSession.exists || currentSession.data().status !== "active") {
-        throw new Error("Exam session is no longer active.");
-      }
-      const updates = {
-        answeredCount: (currentSession.data().answeredCount || 0) +
-          (existingAnswer.exists ? 0 : 1),
-        lastActivityAt: FieldValue.serverTimestamp(),
-      };
-      if (currentQuestion !== undefined) {
-        updates.currentQuestion = currentQuestion;
-      } else if (questionDoc.data().order) {
-        updates.currentQuestion = questionDoc.data().order;
-      }
-      transaction.set(answerRef, {
-        questionId,
-        answer,
-        answeredAt: FieldValue.serverTimestamp(),
-      });
-      transaction.update(sessionRef, updates);
+    const result = await submitAnswerWithRules(request, {
+      sessionId,
+      questionId,
+      answer,
+      currentQuestion,
     });
+
+    if (result.error === "expired") {
+      await expireSession(db.collection("examSessions").doc(sessionId));
+      return response.status(400).json({
+        success: false,
+        message: "Exam time has expired.",
+      });
+    }
+    if (result.error === "notFound") {
+      return response.status(404).json({
+        success: false,
+        message: "Exam session not found.",
+      });
+    }
+    if (result.error === "forbidden") {
+      return response.status(403).json({
+        success: false,
+        message: "You are not authorized to access this exam session.",
+      });
+    }
+    if (result.error === "questionNotFound") {
+      return response.status(404).json({
+        success: false,
+        message: "Question not found in this exam.",
+      });
+    }
+    if (result.error === "notActive") {
+      return response.status(400).json({
+        success: false,
+        message: "This exam session is not active.",
+      });
+    }
+    if (result.error === "conflict") {
+      return response.status(409).json({
+        success: false,
+        message: "The exam session changed; submit the answer again.",
+      });
+    }
+    if (result.error === "invalidProgress") {
+      return response.status(400).json({
+        success: false,
+        message: "The answer would exceed the exam question count.",
+      });
+    }
 
     return response.status(200).json({
       success: true,
@@ -244,7 +409,123 @@ const submitAnswer = onRequest(withAuth(async (request, response) => {
   }
 }));
 
-const finishExam = onRequest(withAuth(async (request, response) => {
+/**
+ * Decrement the active-session counter within a terminal transition.
+ * @param {FirebaseFirestore.Transaction} transaction Firestore transaction.
+ * @param {FirebaseFirestore.DocumentReference} capacityRef Counter reference.
+ * @param {FirebaseFirestore.DocumentSnapshot} capacityDoc Counter snapshot.
+ */
+function releaseActiveSlot(transaction, capacityRef, capacityDoc) {
+  const activeCount = capacityDoc.exists ?
+    Math.max(0, Number(capacityDoc.data().activeCount) - 1) : 0;
+  transaction.set(capacityRef, {
+    activeCount,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+}
+
+/**
+ * Atomically expire an active session after its server-side deadline.
+ * @param {FirebaseFirestore.DocumentReference} sessionRef Session reference.
+ * @return {Promise<boolean>} Whether this call performed the transition.
+ */
+async function expireSession(sessionRef) {
+  return db.runTransaction(async (transaction) => {
+    const sessionDoc = await transaction.get(sessionRef);
+    if (!sessionDoc.exists || sessionDoc.data().status !== "active") {
+      return false;
+    }
+
+    const session = sessionDoc.data();
+    const deadline = session.deadline;
+    if (!deadline || deadline.toMillis() > Timestamp.now().toMillis()) {
+      return false;
+    }
+
+    const examRef = db.collection("exams").doc(session.examId);
+    const attemptRef = db.collection("examAttempts")
+        .doc(`${session.examId}_${session.candidateId}`);
+    const capacityRef = db.collection("examCapacity").doc(session.examId);
+    const candidateRef = db.collection("candidates").doc(session.candidateId);
+    const [examDoc, attemptDoc, capacityDoc, candidateDoc] =
+      await Promise.all([
+        transaction.get(examRef),
+        transaction.get(attemptRef),
+        transaction.get(capacityRef),
+        transaction.get(candidateRef),
+      ]);
+    const exam = examDoc.exists ? examDoc.data() : {};
+    const attempt = attemptDoc.exists ? attemptDoc.data() : null;
+    if (attempt && (attempt.candidateId !== session.candidateId ||
+        attempt.examId !== session.examId ||
+        attempt.status !== "inProgress")) {
+      throw new Error("The exam attempt record is inconsistent.");
+    }
+
+    const {score, totalQuestions} = await calculateScoreInTransaction(
+        transaction, sessionRef, examRef, session);
+    const notificationRef = notificationReference(
+        db, session.examId, sessionRef.id, "exam_expired");
+    const notificationDoc = notificationRef ?
+      await transaction.get(notificationRef) : null;
+    if (Timestamp.now().toMillis() < deadline.toMillis()) return false;
+
+    const completedAt = deadline;
+    const timeTakenSeconds = calculateTimeTakenSeconds(
+        session, completedAt, exam.durationMinutes);
+    const scoreVisible = exam.showFinalScore === true;
+    const terminalSession = {
+      status: "expired",
+      score,
+      totalQuestions,
+      scoreVisible,
+      completedAt,
+      finishedAt: FieldValue.serverTimestamp(),
+      finishReason: "timeExpired",
+      timeTakenSeconds,
+    };
+    const terminalAttempt = {
+      examId: session.examId,
+      candidateId: session.candidateId,
+      status: "expired",
+      score,
+      totalQuestions,
+      scoreVisible,
+      completedAt,
+      finishedAt: FieldValue.serverTimestamp(),
+      finishReason: "timeExpired",
+      timeTakenSeconds,
+    };
+    transaction.update(sessionRef, terminalSession);
+    if (attemptDoc.exists) {
+      transaction.update(attemptRef, terminalAttempt);
+    } else {
+      transaction.create(attemptRef, {
+        ...terminalAttempt,
+        startedAt: session.startedAt || null,
+      });
+    }
+    releaseActiveSlot(transaction, capacityRef, capacityDoc);
+    if (notificationRef && !notificationDoc.exists) {
+      transaction.create(notificationRef, notificationData({
+        notificationId: notificationRef.id,
+        candidateId: session.candidateId,
+        candidateName: candidateDoc.exists ?
+          candidateDoc.data().name : undefined,
+        examId: session.examId,
+        sessionId: sessionRef.id,
+        type: "exam_expired",
+        finalScore: exam.showFinalScore === true ? score : undefined,
+        totalQuestions: exam.showFinalScore === true ?
+          totalQuestions : undefined,
+        timeTakenSeconds,
+      }));
+    }
+    return true;
+  });
+}
+
+const finishExam = onRequest(withCandidate(async (request, response) => {
   if (request.method !== "POST") {
     return response.status(405).json({
       success: false,
@@ -263,125 +544,121 @@ const finishExam = onRequest(withAuth(async (request, response) => {
     }
 
     const sessionRef = db.collection("examSessions").doc(sessionId);
-    const sessionDoc = await sessionRef.get();
-
-    if (!sessionDoc.exists) {
-      return response.status(404).json({
-        success: false,
-        message: "Exam session not found.",
-      });
-    }
-
-    const session = sessionDoc.data();
-
-    if (session.candidateId !== request.auth.uid) {
-      return response.status(403).json({
-        success: false,
-        message: "You are not authorized to access this exam session.",
-      });
-    }
-
-    if (session.status !== "active") {
-      return response.status(400).json({
-        success: false,
-        message: "Exam session is not active.",
-      });
-    }
-
-    const examRef = db.collection("exams").doc(session.examId);
-    const {score, totalQuestions} =
-      await calculateScore(sessionRef, examRef);
-    const [examDoc, candidateDoc] = await Promise.all([
-      examRef.get(),
-      db.collection("candidates").doc(session.candidateId).get(),
-    ]);
-    if (!examDoc.exists) {
-      return response.status(404).json({
-        success: false,
-        message: "Exam not found.",
-      });
-    }
-    const exam = examDoc.data();
-    const candidate = candidateDoc.exists ? candidateDoc.data() : {};
-    const attemptRef = db.collection("examAttempts")
-        .doc(`${session.examId}_${session.candidateId}`);
-    const notificationRef = notificationReference(db, exam, sessionId,
-        "exam_completed");
-
     const transitioned = await db.runTransaction(async (transaction) => {
-      const [currentSession, attemptDoc] = await Promise.all([
-        transaction.get(sessionRef),
-        transaction.get(attemptRef),
-      ]);
+      const currentSession = await transaction.get(sessionRef);
+      if (!currentSession.exists) return {error: "notFound"};
 
-      if (
-        !currentSession.exists ||
-        currentSession.data().status !== "active"
-      ) return null;
-      if (!attemptDoc.exists) {
-        throw new Error("Exam attempt record is missing.");
+      const session = currentSession.data();
+      if (session.candidateId !== request.auth.uid) {
+        return {error: "forbidden"};
+      }
+      if (session.status !== "active") return {error: "notActive"};
+
+      const examRef = db.collection("exams").doc(session.examId);
+      const attemptRef = db.collection("examAttempts")
+          .doc(`${session.examId}_${session.candidateId}`);
+      const capacityRef = db.collection("examCapacity").doc(session.examId);
+      const candidateRef = db.collection("candidates")
+          .doc(session.candidateId);
+      const [examDoc, attemptDoc, capacityDoc, candidateDoc] =
+        await Promise.all([
+          transaction.get(examRef),
+          transaction.get(attemptRef),
+          transaction.get(capacityRef),
+          transaction.get(candidateRef),
+        ]);
+      if (!examDoc.exists) return {error: "examNotFound"};
+
+      const exam = examDoc.data();
+      const attempt = attemptDoc.exists ? attemptDoc.data() : null;
+      if (attempt && (attempt.candidateId !== session.candidateId ||
+          attempt.examId !== session.examId ||
+          attempt.status !== "inProgress")) {
+        return {error: "attemptInconsistent"};
       }
 
-      let notificationDoc;
-      if (notificationRef) {
-        notificationDoc = await transaction.get(notificationRef);
+      const {score, totalQuestions} = await calculateScoreInTransaction(
+          transaction, sessionRef, examRef, session);
+      const notificationRef = notificationReference(
+          db, session.examId, sessionId, "exam_completed");
+      const notificationDoc = notificationRef ?
+        await transaction.get(notificationRef) : null;
+      if (session.deadline &&
+          Timestamp.now().toMillis() >= session.deadline.toMillis()) {
+        return {error: "expired"};
       }
-      const terminalSession = currentSession.data();
+
       const completedAt = Timestamp.now();
       const timeTakenSeconds = calculateTimeTakenSeconds(
-          terminalSession, completedAt, exam.durationMinutes);
-
-      transaction.update(sessionRef, {
+          session, completedAt, exam.durationMinutes);
+      const scoreVisible = exam.showFinalScore === true;
+      const terminalData = {
         status: "completed",
         score,
         totalQuestions,
+        scoreVisible,
         completedAt,
         finishedAt: FieldValue.serverTimestamp(),
         timeTakenSeconds,
-      });
-
-      transaction.update(attemptRef, {
-        status: "completed",
-        score,
-        totalQuestions,
-        completedAt,
-        finishedAt: FieldValue.serverTimestamp(),
-        timeTakenSeconds,
-      });
-      if (notificationRef && !notificationDoc.exists) {
-        const notificationId = notificationRef.id;
-        transaction.create(notificationRef, notificationData({
-          notificationId,
-          examinerId: exam.examinerId,
+      };
+      transaction.update(sessionRef, terminalData);
+      if (attemptDoc.exists) {
+        transaction.update(attemptRef, terminalData);
+      } else {
+        transaction.create(attemptRef, {
+          ...terminalData,
+          examId: session.examId,
           candidateId: session.candidateId,
-          candidateName: candidate.name,
+          startedAt: session.startedAt || null,
+        });
+      }
+      releaseActiveSlot(transaction, capacityRef, capacityDoc);
+      if (notificationRef && !notificationDoc.exists) {
+        transaction.create(notificationRef, notificationData({
+          notificationId: notificationRef.id,
+          candidateId: session.candidateId,
+          candidateName: candidateDoc.exists ?
+            candidateDoc.data().name : undefined,
           examId: session.examId,
           sessionId,
           type: "exam_completed",
-          finalScore: score,
-          totalQuestions,
+          finalScore: scoreVisible ? score : undefined,
+          totalQuestions: scoreVisible ? totalQuestions : undefined,
           timeTakenSeconds,
         }));
       }
-      return {timeTakenSeconds};
+      return {
+        score,
+        totalQuestions,
+        scoreVisible,
+        timeTakenSeconds,
+      };
     });
 
-    if (!transitioned) {
+    if (transitioned.error === "expired") {
+      await expireSession(sessionRef);
       return response.status(409).json({
         success: false,
-        message: "Exam session is no longer active.",
+        message: "Exam time has expired.",
       });
     }
-    if (!notificationRef) {
-      console.warn(`Exam ${session.examId} has no examiner assignment; ` +
-        "completion notification skipped.");
+    if (transitioned.error) {
+      const errors = {
+        notFound: [404, "Exam session not found."],
+        forbidden: [403, "You are not authorized to access this exam session."],
+        notActive: [409, "Exam session is no longer active."],
+        examNotFound: [404, "Exam not found."],
+        attemptInconsistent: [409, "The exam attempt record is inconsistent."],
+      };
+      const [status, message] = errors[transitioned.error];
+      return response.status(status).json({success: false, message});
     }
-
     return response.status(200).json({
       success: true,
       message: "Exam finished successfully.",
-      score: exam.showFinalScore ? score : null,
-      totalQuestions: exam.showFinalScore ? totalQuestions : null,
+      score: transitioned.scoreVisible ? transitioned.score : null,
+      totalQuestions: transitioned.scoreVisible ?
+        transitioned.totalQuestions : null,
       timeTakenSeconds: transitioned.timeTakenSeconds,
     });
   } catch (error) {
@@ -393,7 +670,74 @@ const finishExam = onRequest(withAuth(async (request, response) => {
   }
 }));
 
-const leaveExam = onRequest(withAuth(async (request, response) => {
+const getMyExamResult = onRequest(withCandidate(async (request, response) => {
+  if (request.method !== "GET") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use GET.",
+    });
+  }
+
+  const sessionId = request.query.sessionId;
+  if (typeof sessionId !== "string" || !sessionId.trim()) {
+    return response.status(400).json({
+      success: false,
+      message: "Session ID is required.",
+    });
+  }
+
+  try {
+    const sessionDoc = await db.collection("examSessions")
+        .doc(sessionId).get();
+    if (!sessionDoc.exists) {
+      return response.status(404).json({
+        success: false,
+        message: "Exam session not found.",
+      });
+    }
+
+    const session = sessionDoc.data();
+    if (session.candidateId !== request.auth.uid) {
+      return response.status(403).json({
+        success: false,
+        message: "You are not authorized to access this exam result.",
+      });
+    }
+    if (session.status === "active") {
+      return response.status(409).json({
+        success: false,
+        message: "The exam result is not available until the session ends.",
+      });
+    }
+
+    const scoreAvailable = session.scoreVisible === true;
+    return response.status(200).json({
+      success: true,
+      result: {
+        sessionId,
+        examId: session.examId,
+        status: session.status,
+        scoreAvailable,
+        score: scoreAvailable ? session.score : null,
+        totalQuestions: scoreAvailable ? session.totalQuestions : null,
+        timeTakenSeconds: Number.isInteger(session.timeTakenSeconds) ?
+          session.timeTakenSeconds : null,
+        completedAt: session.completedAt &&
+          session.completedAt.toDate().toISOString(),
+        terminationReason: session.terminationReason ||
+          session.finishReason || null,
+      },
+    });
+  } catch (error) {
+    console.error("Get Candidate Exam Result Error:", error);
+    return response.status(500).json({
+      success: false,
+      message: "Something went wrong while getting the exam result.",
+    });
+  }
+}));
+
+const leaveExam = onRequest(withCandidate(async (request, response) => {
   if (request.method !== "POST") {
     return response.status(405).json({
       success: false,
@@ -421,20 +765,24 @@ const leaveExam = onRequest(withAuth(async (request, response) => {
       if (session.status !== "active") {
         return {error: "notActive"};
       }
-      if (session.deadline && session.deadline.toDate() <= new Date()) {
+      if (session.deadline &&
+          Timestamp.now().toMillis() >= session.deadline.toMillis()) {
         return {error: "expired"};
       }
 
       const attemptRef = db.collection("examAttempts")
           .doc(`${session.examId}_${request.auth.uid}`);
       const examRef = db.collection("exams").doc(session.examId);
+      const capacityRef = db.collection("examCapacity").doc(session.examId);
       const candidateRef = db.collection("candidates")
           .doc(request.auth.uid);
-      const [attemptDoc, examDoc, candidateDoc] = await Promise.all([
-        transaction.get(attemptRef),
-        transaction.get(examRef),
-        transaction.get(candidateRef),
-      ]);
+      const [attemptDoc, examDoc, candidateDoc, capacityDoc] =
+        await Promise.all([
+          transaction.get(attemptRef),
+          transaction.get(examRef),
+          transaction.get(candidateRef),
+          transaction.get(capacityRef),
+        ]);
       if (!attemptDoc.exists) return {error: "attemptMissing"};
 
       const attempt = attemptDoc.data();
@@ -446,8 +794,8 @@ const leaveExam = onRequest(withAuth(async (request, response) => {
 
       const exam = examDoc.exists ? examDoc.data() : {};
       const candidate = candidateDoc.exists ? candidateDoc.data() : {};
-      const notificationRef = notificationReference(db, exam, sessionId,
-          "exam_abandoned");
+      const notificationRef = notificationReference(
+          db, session.examId, sessionId, "exam_abandoned");
       let notificationDoc;
       if (notificationRef) {
         notificationDoc = await transaction.get(notificationRef);
@@ -456,9 +804,11 @@ const leaveExam = onRequest(withAuth(async (request, response) => {
       const completedAt = Timestamp.now();
       const timeTakenSeconds = calculateTimeTakenSeconds(
           session, completedAt, exam.durationMinutes);
+      const scoreVisible = exam.showFinalScore === true;
       transaction.update(sessionRef, {
         status: "abandoned",
         score: 0,
+        scoreVisible,
         completedAt,
         finishedAt: FieldValue.serverTimestamp(),
         terminationAt: completedAt,
@@ -468,34 +818,38 @@ const leaveExam = onRequest(withAuth(async (request, response) => {
       if (notificationRef && !notificationDoc.exists) {
         transaction.create(notificationRef, notificationData({
           notificationId: notificationRef.id,
-          examinerId: exam.examinerId,
           candidateId: request.auth.uid,
           candidateName: candidate.name,
           examId: session.examId,
           sessionId,
           type: "exam_abandoned",
-          finalScore: 0,
-          totalQuestions: session.totalQuestions,
+          finalScore: scoreVisible ? 0 : undefined,
+          totalQuestions: scoreVisible ? session.totalQuestions : undefined,
           timeTakenSeconds,
         }));
       }
       transaction.update(attemptRef, {
         status: "abandoned",
         score: 0,
+        scoreVisible,
         completedAt,
         finishedAt: FieldValue.serverTimestamp(),
         terminationAt: completedAt,
         terminationReason: "candidate_left",
         timeTakenSeconds,
       });
+      releaseActiveSlot(transaction, capacityRef, capacityDoc);
       return {
         success: true,
-        notificationSkipped: !notificationRef,
+        scoreVisible,
         timeTakenSeconds,
       };
     });
 
     if (result.error) {
+      if (result.error === "expired") {
+        await expireSession(sessionRef);
+      }
       const responses = {
         notFound: [404, "Exam session not found."],
         forbidden: [403, "You are not authorized to access this session."],
@@ -507,16 +861,12 @@ const leaveExam = onRequest(withAuth(async (request, response) => {
       const [status, message] = responses[result.error];
       return response.status(status).json({success: false, message});
     }
-    if (result.notificationSkipped) {
-      console.warn("Examiner notification skipped for session " +
-        `${sessionId}: exam assignment is missing.`);
-    }
     return response.status(200).json({
       success: true,
       message: "Exam abandoned successfully.",
       sessionId,
       status: "abandoned",
-      score: 0,
+      score: result.scoreVisible ? 0 : null,
       terminationReason: "candidate_left",
       timeTakenSeconds: result.timeTakenSeconds,
     });
@@ -544,7 +894,7 @@ function monitoringSession(sessionId, session, candidate, exam) {
     candidate: {uid: session.candidateId, name: candidate.name || null},
     exam: {id: session.examId, title: exam.title || null},
     status: session.status,
-    score: session.status === "abandoned" ? 0 : undefined,
+    score: session.scoreVisible === true ? session.score : undefined,
     terminationReason: session.terminationReason ||
       session.finishReason || null,
     currentQuestion: session.currentQuestion || 1,
@@ -565,59 +915,63 @@ function monitoringSession(sessionId, session, candidate, exam) {
   };
 }
 
-const getExamMonitoringSessions = onRequest(
-    async (request, response) => {
-      if (request.method !== "GET") {
-        return response.status(405).json({
+const getExamMonitoringSessions = onRequest(async (request, response) => {
+  if (request.method !== "GET") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use GET.",
+    });
+  }
+  try {
+    const pageSize = Math.min(100, Math.max(1,
+        Number.parseInt(request.query.pageSize, 10) || 50));
+    const examId = request.query.examId;
+    let query = db.collection("examSessions")
+        .where("status", "==", "active");
+    if (examId) query = query.where("examId", "==", examId);
+    query = query.orderBy("deadline").limit(pageSize);
+    if (request.query.cursor) {
+      const cursor = await db.collection("examSessions")
+          .doc(request.query.cursor).get();
+      if (!cursor.exists) {
+        return response.status(400).json({
           success: false,
-          message: "Method not allowed. Use GET.",
+          message: "Invalid pagination cursor.",
         });
       }
-      try {
-        const pageSize = Math.min(100, Math.max(1,
-            Number.parseInt(request.query.pageSize, 10) || 50));
-        const examId = request.query.examId;
-        let query = db.collection("examSessions")
-            .where("status", "==", "active");
-        if (examId) query = query.where("examId", "==", examId);
-        query = query.orderBy("deadline").limit(pageSize);
-        if (request.query.cursor) {
-          const cursor = await db.collection("examSessions")
-              .doc(request.query.cursor).get();
-          if (!cursor.exists) {
-            return response.status(400).json({
-              success: false,
-              message: "Invalid pagination cursor.",
-            });
-          }
-          query = query.startAfter(cursor);
-        }
-        const snapshot = await query.get();
-        const sessions = await Promise.all(snapshot.docs.map(async (doc) => {
-          const data = doc.data();
-          const [candidateDoc, examDoc] = await Promise.all([
-            db.collection("candidates").doc(data.candidateId).get(),
-            db.collection("exams").doc(data.examId).get(),
-          ]);
-          return monitoringSession(doc.id, data,
+      query = query.startAfter(cursor);
+    }
+    const snapshot = await query.get();
+    const sessions = await Promise.all(snapshot.docs.map(async (doc) => {
+      const data = doc.data();
+      const [candidateDoc, examDoc] = await Promise.all([
+        db.collection("candidates").doc(data.candidateId).get(),
+        db.collection("exams").doc(data.examId).get(),
+      ]);
+      return monitoringSession(doc.id, data,
               candidateDoc.exists ? candidateDoc.data() : {},
               examDoc.exists ? examDoc.data() : {});
-        }));
-        return response.status(200).json({
-          success: true,
-          sessions,
-          nextCursor: snapshot.size === pageSize ?
+    }));
+    return response.status(200).json({
+      success: true,
+      sessions,
+      nextCursor: snapshot.size === pageSize ?
             snapshot.docs[snapshot.docs.length - 1].id : null,
-        });
-      } catch (error) {
-        console.error("Get Exam Monitoring Sessions Error:", error);
-        return response.status(500).json({
-          success: false,
-          message: "Unable to retrieve monitoring sessions.",
-        });
-      }
-    },
+    });
+  } catch (error) {
+    console.error("Get Exam Monitoring Sessions Error:", error);
+    return response.status(500).json({
+      success: false,
+      message: "Unable to retrieve monitoring sessions.",
+    });
+  }
+},
 );
+/**
+ * Get answers for a monitoring session, ordered by submission time.
+ * @param {Object} sessionRef Firestore session reference.
+ * @return {Promise<Array<Object>>} Ordered answer records.
+ */
 async function getMonitoringAnswers(sessionRef) {
   const snapshot = await sessionRef.collection("answers")
       .orderBy("answeredAt")
@@ -634,165 +988,84 @@ async function getMonitoringAnswers(sessionRef) {
     };
   });
 }
-const getExamMonitoringSession = onRequest(
-    async (request, response) => {
-      if (request.method !== "GET") {
-        return response.status(405).json({
-          success: false,
-          message: "Method not allowed. Use GET.",
-        });
-      }
-      const sessionId = request.query.sessionId;
-      if (!sessionId) {
-        return response.status(400).json({
-          success: false,
-          message: "Session ID is required.",
-        });
-      }
-      try {
-        const sessionDoc = await db.collection("examSessions")
-            .doc(sessionId).get();
-        if (!sessionDoc.exists) {
-          return response.status(404).json({
-            success: false,
-            message: "Exam session not found.",
-          });
-        }
-        const session = sessionDoc.data();
-      const [candidateDoc, examDoc, answers] = await Promise.all([
-  db.collection("candidates").doc(session.candidateId).get(),
-  db.collection("exams").doc(session.examId).get(),
-  getMonitoringAnswers(sessionDoc.ref),
-]);
-       return response.status(200).json({
-  success: true,
-  session: {
-    ...monitoringSession(
-        sessionDoc.id,
-        session,
+const getExamMonitoringSession = onRequest(async (request, response) => {
+  if (request.method !== "GET") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use GET.",
+    });
+  }
+  const sessionId = request.query.sessionId;
+  if (!sessionId) {
+    return response.status(400).json({
+      success: false,
+      message: "Session ID is required.",
+    });
+  }
+  try {
+    const sessionDoc = await db.collection("examSessions")
+        .doc(sessionId).get();
+    if (!sessionDoc.exists) {
+      return response.status(404).json({
+        success: false,
+        message: "Exam session not found.",
+      });
+    }
+    const session = sessionDoc.data();
+    const [candidateDoc, examDoc, answers] = await Promise.all([
+      db.collection("candidates").doc(session.candidateId).get(),
+      db.collection("exams").doc(session.examId).get(),
+      getMonitoringAnswers(sessionDoc.ref),
+    ]);
+    return response.status(200).json({
+      success: true,
+      session: {
+        ...monitoringSession(
+            sessionDoc.id,
+            session,
         candidateDoc.exists ? candidateDoc.data() : {},
         examDoc.exists ? examDoc.data() : {},
-    ),
-    answers,
-  },
-});
-      } catch (error) {
-        console.error("Get Exam Monitoring Session Error:", error);
-        return response.status(500).json({
-          success: false,
-          message: "Unable to retrieve monitoring session.",
-        });
-      }
-    },
+        ),
+        answers,
+      },
+    });
+  } catch (error) {
+    console.error("Get Exam Monitoring Session Error:", error);
+    return response.status(500).json({
+      success: false,
+      message: "Unable to retrieve monitoring session.",
+    });
+  }
+},
 );
 
-const autoFinishExpiredExams = onSchedule(
-    "every 1 minutes",
-    async () => {
+const autoFinishExpiredExams = onSchedule("every 1 minutes", async () => {
+  try {
+    const sessionsSnapshot = await db.collection("examSessions")
+        .where("status", "==", "active")
+        .where("deadline", "<=", Timestamp.now())
+        .get();
+
+    for (const sessionDoc of sessionsSnapshot.docs) {
       try {
-        const now = new Date();
-        const sessionsSnapshot = await db.collection("examSessions")
-            .where("status", "==", "active")
-            .get();
-
-        for (const sessionDoc of sessionsSnapshot.docs) {
-          const session = sessionDoc.data();
-
-          if (!session.deadline || session.deadline.toDate() > now) {
-            continue;
-          }
-
-          const sessionRef = sessionDoc.ref;
-          const examRef = db.collection("exams").doc(session.examId);
-          const {score, totalQuestions} =
-          await calculateScore(sessionRef, examRef);
-          const [examDoc, candidateDoc] = await Promise.all([
-            examRef.get(),
-            db.collection("candidates").doc(session.candidateId).get(),
-          ]);
-          const exam = examDoc.exists ? examDoc.data() : {};
-          const candidate = candidateDoc.exists ? candidateDoc.data() : {};
-          const attemptRef = db.collection("examAttempts")
-              .doc(`${session.examId}_${session.candidateId}`);
-          const notificationRef = notificationReference(db, exam, sessionDoc.id,
-              "exam_expired");
-          const transitioned = await db.runTransaction(async (transaction) => {
-            const [currentSession, attemptDoc] = await Promise.all([
-              transaction.get(sessionRef),
-              transaction.get(attemptRef),
-            ]);
-
-            if (
-              !currentSession.exists ||
-            currentSession.data().status !== "active"
-            ) return false;
-            if (!attemptDoc.exists) {
-              throw new Error("Exam attempt record is missing.");
-            }
-            let notificationDoc;
-            if (notificationRef) {
-              notificationDoc = await transaction.get(notificationRef);
-            }
-            const terminalSession = currentSession.data();
-            const completedAt = Timestamp.now();
-            const timeTakenSeconds = calculateTimeTakenSeconds(
-                terminalSession, completedAt, exam.durationMinutes);
-
-            transaction.update(sessionRef, {
-              status: "expired",
-              score,
-              totalQuestions,
-              completedAt,
-              finishedAt: FieldValue.serverTimestamp(),
-              finishReason: "timeExpired",
-              timeTakenSeconds,
-            });
-
-            transaction.update(attemptRef, {
-              status: "completed",
-              score,
-              totalQuestions,
-              completedAt,
-              finishedAt: FieldValue.serverTimestamp(),
-              finishReason: "timeExpired",
-              timeTakenSeconds,
-            });
-            if (notificationRef && !notificationDoc.exists) {
-              transaction.create(notificationRef, notificationData({
-                notificationId: notificationRef.id,
-                examinerId: exam.examinerId,
-                candidateId: session.candidateId,
-                candidateName: candidate.name,
-                examId: session.examId,
-                sessionId: sessionDoc.id,
-                type: "exam_expired",
-                finalScore: score,
-                totalQuestions,
-                timeTakenSeconds,
-              }));
-            }
-            return true;
-          });
-
-          if (transitioned && !notificationRef) {
-            console.warn(`Exam ${session.examId} has no examiner assignment; ` +
-              `expiration notification skipped for ${sessionDoc.id}.`);
-          }
-          if (transitioned) {
-            console.log(`Session ${sessionDoc.id} auto-finished.`);
-          }
+        if (await expireSession(sessionDoc.ref)) {
+          console.log(`Session ${sessionDoc.id} auto-finished.`);
         }
       } catch (error) {
-        console.error("Auto Finish Error:", error);
+        console.error(`Auto Finish Error for ${sessionDoc.id}:`, error);
       }
-    },
-);
+    }
+  } catch (error) {
+    console.error("Auto Finish Error:", error);
+  }
+});
 
 module.exports = {
   startExam,
   submitAnswer,
   finishExam,
   leaveExam,
+  getMyExamResult,
   getExamMonitoringSessions,
   getExamMonitoringSession,
   autoFinishExpiredExams,

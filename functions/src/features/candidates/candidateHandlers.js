@@ -1,15 +1,25 @@
 
 const {onRequest} = require("firebase-functions/v2/https");
 const {auth, db, FieldValue} = require("../../config/firebase");
-const {withAuth} = require("../../shared/auth");
+const {withCandidate} = require("../../shared/auth");
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/**
+ * Check whether a string has the expected email address shape.
+ * @param {string} email Email address to validate.
+ * @return {boolean} Whether the email address is valid.
+ */
 function isValidEmail(email) {
   return typeof email === "string" &&
     emailPattern.test(email.trim());
 }
 
+/**
+ * Serialize a Firestore date value for an HTTP response.
+ * @param {Object} value Firestore timestamp or JavaScript Date.
+ * @return {?string} ISO date string, or null when unavailable.
+ */
 function serializeDate(value) {
   if (!value) return null;
 
@@ -135,7 +145,8 @@ const loginCandidate = onRequest(async (request, response) => {
     });
   }
 
-  const apiKey = process.env.WEB_API_KEY;
+  const apiKey = process.env.WEB_API_KEY ||
+    process.env.FIREBASE_WEB_API_KEY;
 
   if (!apiKey) {
     console.error("WEB_API_KEY is not configured.");
@@ -148,10 +159,10 @@ const loginCandidate = onRequest(async (request, response) => {
 
   const emulatorHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
 
-  const endpoint = emulatorHost
-    ? `http://${emulatorHost}/identitytoolkit.googleapis.com/v1/` +
-      "accounts:signInWithPassword"
-    : "https://identitytoolkit.googleapis.com/v1/" +
+  const endpoint = emulatorHost ?
+    `http://${emulatorHost}/identitytoolkit.googleapis.com/v1/` +
+      "accounts:signInWithPassword" :
+    "https://identitytoolkit.googleapis.com/v1/" +
       "accounts:signInWithPassword";
 
   try {
@@ -231,7 +242,7 @@ const loginCandidate = onRequest(async (request, response) => {
   }
 });
 
-const getCurrentCandidate = onRequest(withAuth(
+const getCurrentCandidate = onRequest(withCandidate(
     async (request, response) => {
       if (request.method !== "GET") {
         return response.status(405).json({
@@ -241,26 +252,7 @@ const getCurrentCandidate = onRequest(withAuth(
       }
 
       try {
-        const profileRef = db.collection("candidates")
-            .doc(request.auth.uid);
-
-        const profile = await profileRef.get();
-
-        if (!profile.exists) {
-          return response.status(404).json({
-            success: false,
-            message: "Candidate profile not found.",
-          });
-        }
-
-        const data = profile.data();
-
-        if (data.role !== "candidate") {
-          return response.status(403).json({
-            success: false,
-            message: "This account is not authorized as a candidate.",
-          });
-        }
+        const data = request.candidate;
 
         return response.status(200).json({
           success: true,

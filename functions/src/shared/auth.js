@@ -1,4 +1,4 @@
-const {auth} = require("../config/firebase");
+const {auth, db} = require("../config/firebase");
 
 /**
  * Verify a Firebase ID token and run a protected HTTP handler.
@@ -19,6 +19,7 @@ function withAuth(handler) {
 
     try {
       request.auth = await auth.verifyIdToken(match[1]);
+      request.idToken = match[1];
       return await handler(request, response);
     } catch (error) {
       if (error.code === "auth/id-token-expired" ||
@@ -41,39 +42,33 @@ function withAuth(handler) {
 }
 
 /**
- * Require the verified Firebase custom claim for an Examiner.
- * @param {Function} handler Authenticated examiner request handler.
+ * Require a verified token backed by a Candidate profile.
+ * @param {Function} handler Authenticated candidate request handler.
  * @return {Function} Cloud Functions HTTP handler.
  */
-function withExaminer(handler) {
-  return withRoles(["examiner", "admin"], handler);
-}
-
-/**
- * Require one of the verified Firebase custom claim roles.
- * @param {Array<string>} roles Allowed role names.
- * @param {Function} handler Authenticated request handler.
- * @return {Function} Cloud Functions HTTP handler.
- */
-function withRoles(roles, handler) {
+function withCandidate(handler) {
   return withAuth(async (request, response) => {
-    if (!roles.includes(request.auth.role)) {
-      return response.status(403).json({
+    const profile = await db.collection("candidates")
+        .doc(request.auth.uid).get();
+    if (!profile.exists) {
+      return response.status(404).json({
         success: false,
-        message: "You are not authorized to access this resource.",
+        message: "Candidate profile not found.",
       });
     }
+    if (profile.data().role !== "candidate") {
+      return response.status(403).json({
+        success: false,
+        message: "This account is not authorized as a candidate.",
+      });
+    }
+
+    request.candidate = profile.data();
     return handler(request, response);
   });
 }
 
-/**
- * Require an Admin custom claim.
- * @param {Function} handler Authenticated admin request handler.
- * @return {Function} Cloud Functions HTTP handler.
- */
-function withAdmin(handler) {
-  return withRoles(["admin"], handler);
-}
-
-module.exports = {withAuth, withExaminer, withAdmin, withRoles};
+module.exports = {
+  withAuth,
+  withCandidate,
+};

@@ -1,3 +1,5 @@
+const {timestampMillis} = require("./examDuration");
+
 /**
  * Calculates a session score and the total number of exam questions.
  * @param {FirebaseFirestore.DocumentReference} sessionRef
@@ -42,4 +44,52 @@ async function calculateScore(sessionRef, examRef) {
   };
 }
 
-module.exports = {calculateScore};
+/**
+ * Calculate a score from the same transactional snapshot used to end a session.
+ * @param {FirebaseFirestore.Transaction} transaction Firestore transaction.
+ * @param {FirebaseFirestore.DocumentReference} sessionRef Session reference.
+ * @param {FirebaseFirestore.DocumentReference} examRef Exam reference.
+ * @param {Object} session Session document data.
+ * @return {Promise<{score: number, totalQuestions: number}>}
+ */
+async function calculateScoreInTransaction(
+    transaction, sessionRef, examRef, session) {
+  const [answersSnapshot, questionsSnapshot, keysSnapshot] =
+    await Promise.all([
+      transaction.get(sessionRef.collection("answers")),
+      transaction.get(examRef.collection("questions")),
+      transaction.get(examRef.collection("answerKeys")),
+    ]);
+
+  const deadlineMillis = timestampMillis(session.deadline);
+  const answers = new Map();
+  answersSnapshot.docs.forEach((doc) => {
+    const data = doc.data();
+    const answeredAt = timestampMillis(data.answeredAt);
+    if (Number.isFinite(deadlineMillis) &&
+        (!Number.isFinite(answeredAt) || answeredAt >= deadlineMillis)) {
+      return;
+    }
+    if (typeof data.answer === "boolean") {
+      answers.set(doc.id, data.answer);
+    }
+  });
+
+  const answerKeys = new Map();
+  keysSnapshot.docs.forEach((doc) => {
+    const answer = doc.data().correctAnswer;
+    if (typeof answer === "boolean") answerKeys.set(doc.id, answer);
+  });
+
+  let score = 0;
+  questionsSnapshot.docs.forEach((doc) => {
+    if (answers.has(doc.id) && answerKeys.has(doc.id) &&
+        answers.get(doc.id) === answerKeys.get(doc.id)) {
+      score++;
+    }
+  });
+
+  return {score, totalQuestions: questionsSnapshot.size};
+}
+
+module.exports = {calculateScore, calculateScoreInTransaction};

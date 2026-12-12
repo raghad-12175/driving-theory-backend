@@ -6,19 +6,73 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isCandidate() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/candidates/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/candidates/$(request.auth.uid))
+          .data.role == 'candidate';
+    }
+
     function ownsCandidate(candidateId) {
-      return signedIn() && request.auth.uid == candidateId;
+      return isCandidate() && request.auth.uid == candidateId;
     }
 
     function ownsSession(sessionId) {
       return signedIn() &&
+        isCandidate() &&
         get(/databases/$(database)/documents/examSessions/$(sessionId))
           .data.candidateId == request.auth.uid;
     }
 
-    function isStaff() {
-      return signedIn() &&
-        request.auth.token.role in ['examiner', 'admin'];
+    function candidateAnswerPath(sessionId, questionId) {
+      return /databases/$(database)/documents/examSessions/$(sessionId)/answers/$(questionId);
+    }
+
+    function candidateSessionPath(sessionId) {
+      return /databases/$(database)/documents/examSessions/$(sessionId);
+    }
+
+    function canSubmitCandidateAnswer(sessionId, questionId) {
+      let session = get(candidateSessionPath(sessionId)).data;
+      let sessionAfter = getAfter(candidateSessionPath(sessionId)).data;
+      let questionPath = /databases/$(database)/documents/exams/$(session.examId)/questions/$(questionId);
+      return isCandidate() &&
+        session.candidateId == request.auth.uid &&
+        session.status == 'active' &&
+        request.time < session.deadline &&
+        exists(questionPath) &&
+        request.resource.data.keys().hasOnly([
+          'questionId', 'answer', 'answeredAt'
+        ]) &&
+        request.resource.data.questionId == questionId &&
+        request.resource.data.answer is bool &&
+        request.resource.data.answeredAt == request.time &&
+        sessionAfter.lastAnsweredQuestionId == questionId &&
+        sessionAfter.lastActivityAt == request.time;
+    }
+
+    function canUpdateCandidateProgress(sessionId) {
+      let questionId = request.resource.data.lastAnsweredQuestionId;
+      let answerPath = candidateAnswerPath(sessionId, questionId);
+      let answerAfter = getAfter(answerPath).data;
+      let answerAlreadyExists = exists(answerPath);
+      return ownsCandidate(resource.data.candidateId) &&
+        resource.data.status == 'active' &&
+        request.time < resource.data.deadline &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'answeredCount', 'currentQuestion', 'lastAnsweredQuestionId',
+          'lastActivityAt'
+        ]) &&
+        request.resource.data.answeredCount ==
+          resource.data.answeredCount + (answerAlreadyExists ? 0 : 1) &&
+        request.resource.data.answeredCount <= resource.data.totalQuestions &&
+        request.resource.data.currentQuestion is int &&
+        request.resource.data.currentQuestion >= 1 &&
+        request.resource.data.lastAnsweredQuestionId is string &&
+        request.resource.data.lastActivityAt == request.time &&
+        answerAfter.questionId == questionId &&
+        answerAfter.answer is bool &&
+        answerAfter.answeredAt == request.time;
     }
 
     // Public exam discovery. All writes remain server-only.
@@ -42,35 +96,40 @@ service cloud.firestore {
     }
 
     match /candidates/{candidateId} {
-      allow read: if ownsCandidate(candidateId) || isStaff();
+      allow read: if ownsCandidate(candidateId);
       allow write: if false;
     }
 
     match /examAttempts/{attemptId} {
-      allow read: if signedIn() &&
-        resource.data.candidateId == request.auth.uid;
+      allow read: if ownsCandidate(resource.data.candidateId) &&
+          (resource.data.status == 'inProgress' ||
+            resource.data.scoreVisible == true);
       allow write: if false;
     }
 
     match /examSessions/{sessionId} {
-      allow read: if isStaff() || (signedIn() &&
-        resource.data.candidateId == request.auth.uid);
-      allow write: if false;
+      allow read: if
+        (request.auth == null && resource.data.status == 'active') ||
+        (ownsCandidate(resource.data.candidateId) &&
+          (resource.data.status == 'active' ||
+            resource.data.scoreVisible == true));
+      allow create, delete: if false;
+      allow update: if canUpdateCandidateProgress(sessionId);
 
       match /answers/{questionId} {
         allow read: if ownsSession(sessionId);
-        allow write: if false;
+        allow create, update: if canSubmitCandidateAnswer(
+          sessionId, questionId
+        );
+        allow delete: if false;
       }
     }
 
-    match /examinerNotifications/{examinerId} {
+    match /examNotifications/{examId} {
       allow read, write: if false;
 
       match /notifications/{notificationId} {
-        allow read: if signedIn() &&
-          request.auth.token.role in ['examiner', 'admin'] &&
-          (request.auth.uid == examinerId ||
-            request.auth.token.role == 'admin');
+        allow read: if request.auth == null;
         allow write: if false;
       }
     }

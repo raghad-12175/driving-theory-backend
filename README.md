@@ -19,18 +19,45 @@ The `registerCandidate` endpoint creates an Authentication account and a
 `candidates/{uid}` profile containing only `uid`, `name`, `email`, `createdAt`,
 and `role`. Login uses Firebase Identity Toolkit and returns an ID token and
 refresh token. Send the ID token as `Authorization: Bearer <ID_TOKEN>` to
-`getCurrentCandidate`, `startExam`, `submitAnswer`, and `finishExam`. Candidate
-identity for exam sessions always comes from the verified token.
+`getCurrentCandidate`, `startExam`, `submitAnswer`, `finishExam`, `leaveExam`,
+and `getMyExamResult`. These endpoints require a valid token whose UID has a
+`candidates/{uid}` profile with `role: "candidate"`. Candidate identity always
+comes from the verified token; no Examiner/Admin custom claims are used.
 
 Set `FIREBASE_WEB_API_KEY` in the Functions environment to the Firebase Web API
 key for the project. Do not commit a production key in source control. Local
 emulator sign-in accepts a placeholder API key; the Firebase CLI exposes the
 Auth emulator to Functions through `FIREBASE_AUTH_EMULATOR_HOST`.
 
+## Candidate exam discovery and results
+
+`GET /getExams` accepts an optional `categoryId` and optional `examDate` query
+parameter. `examDate` must be a valid UTC calendar date in `YYYY-MM-DD` format
+and filters `examDate` to that UTC day. Both filters can be combined:
+
+```text
+GET {{baseUrl}}/getExams?categoryId={{categoryId}}&examDate=2027-01-15
+```
+
+The existing response shape (`success`, `count`, and `exams`) is unchanged.
+Date filtering is only for browsing. The project does not define whether an
+exam may be started before or after its `examDate`, so `startExam` does not
+infer a start-availability policy from that field.
+
+After a session ends, retrieve its permitted result with
+`GET /getMyExamResult?sessionId={{sessionId}}` and the Candidate Bearer header.
+The response contains the session status, completion time, elapsed time, and
+termination reason. `score` and `totalQuestions` are returned only when
+`showFinalScore` was enabled at the terminal transition; otherwise both are
+`null` and `scoreAvailable` is `false`. A Candidate may still retrieve these
+non-score fields even though Firestore rules deny reads of a hidden-score
+terminal session or attempt document.
+
 ## Bruno examples
 
-Use `baseUrl` as `http://127.0.0.1:5001/drivingtheoryapp-7f14d/us-central1`
-for emulators. Replace it with the deployed Functions base URL in production.
+For the isolated emulator setup below, use
+`http://127.0.0.1:5101/demo-driving-theory-notifications/us-central1` as
+`baseUrl`. Do not substitute a production URL when running these examples.
 Set `token` from the login response and set `examId` from the existing exams
 endpoint. `sessionId` comes from the start exam response.
 
@@ -87,14 +114,44 @@ Authorization header:
 {"sessionId": "{{sessionId}}"}
 ```
 
-On success, the endpoint returns HTTP 200 with status `abandoned`, score `0`,
-and termination reason `candidate_left`. It requires a valid Firebase ID token
-and derives the candidate UID from that token. Expected errors include 400 for
+On success, the endpoint returns HTTP 200 with status `abandoned` and
+termination reason `candidate_left`. The stored score is always zero; the
+response includes `score: 0` only when `showFinalScore` is enabled and otherwise
+returns `score: null`. It requires a valid Firebase ID token and derives the
+candidate UID from that token. Expected errors include 400 for
 a missing session ID, 401 for a missing or invalid token, 403 for another
 candidate's session, 404 for an unknown session, and 409 if the session is no
 longer active, its deadline has passed, or its attempt record is missing or
 inconsistent. A repeated leave request returns 409 and does not alter the
 existing terminal state.
+
+Retrieve a completed or terminated Candidate result (`GET
+{{baseUrl}}/getMyExamResult?sessionId={{sessionId}}`), with the same
+Authorization header. The request accepts only the session ID; Candidate
+ownership is derived from the token. When the score is visible, the response
+includes:
+
+```json
+{
+  "success": true,
+  "result": {
+    "sessionId": "<session ID>",
+    "examId": "<exam ID>",
+    "status": "completed",
+    "scoreAvailable": true,
+    "score": 8,
+    "totalQuestions": 10,
+    "timeTakenSeconds": 900,
+    "completedAt": "<ISO timestamp>",
+    "terminationReason": null
+  }
+}
+```
+
+When the score is hidden, the same response returns `scoreAvailable: false`,
+`score: null`, and `totalQuestions: null`. An unknown session returns 404, a
+session owned by another Candidate returns 403, and an active session returns
+409.
 
 Session transitions are `active` to `completed` when finished normally,
 `active` to `expired` through the existing deadline handler, or `active` to
@@ -106,130 +163,97 @@ does not abandon an exam; inactivity-based abandonment is not implemented.
 
 ## Emulator flow
 
-Run `npm run emulators` from `functions/`. It starts Functions on port 5001,
-Firestore on 8081, and Authentication on 9099. Use the `baseUrl` above and
-register/login through the Functions endpoints. The Functions emulator routes
-Admin Auth operations to the Auth emulator; login calls its Identity Toolkit
-emulator endpoint when `FIREBASE_AUTH_EMULATOR_HOST` is set. Candidate profile
-documents are written to the Firestore emulator. Use a local `.env` file or
-your shell environment for `FIREBASE_WEB_API_KEY`; `demo-key` is sufficient
-for emulator requests.
+From the project root, start the isolated test emulators with
+`firebase emulators:start --config firebase.test.json --only
+auth,firestore,functions,pubsub --project demo-driving-theory-notifications`.
+This uses Functions port 5101, Firestore 8181, Authentication 9199, and Pub/Sub
+8085. Use the
+`baseUrl` above and register/login through the Functions endpoints. The
+Functions emulator routes Admin Auth operations to the Auth emulator. Use a
+local `.env` file or your shell environment for `FIREBASE_WEB_API_KEY`;
+`demo-key` is sufficient for emulator requests.
 
-## Examiner monitoring
+## Public Examiner App endpoints
 
-Examiner identity is provisioned only by a trusted operator. After verifying
-the staff member out of band, an operator sets the Firebase Auth custom claim
-from the local Admin SDK script. Custom claims are the authorization source;
-the profile role is informational and kept in sync for the existing profile
-model. The script uses Application Default Credentials and requires an
-explicit Firebase project ID. Authenticate with an appropriately restricted
-operator account (for example, `gcloud auth application-default login`), then
-from `functions/`:
+The Examiner App has no registration, login, Firebase account, or Bearer-token
+requirement. These management and monitoring routes are publicly accessible:
 
-```js
-node scripts/manage-role.js set <uid> examiner
-node scripts/manage-role.js revoke <uid>
+- `POST /createCategory`, `DELETE /deleteCategory?categoryId=...`
+- `POST /createExam`, `GET /getExams`, `PATCH /updateExam`,
+  `DELETE /deleteExam?examId=...`
+- `POST /addQuestion`, `GET /getQuestions?examId=...`,
+  `DELETE /deleteQuestion?examId=...&questionId=...`
+- `GET /getExamMonitoringSessions?examId=...&pageSize=50&cursor=...`
+- `GET /getExamMonitoringSession?sessionId=...`
+- `GET /getExaminerNotifications?examId=...&pageSize=50&isRead=false`
+- `PATCH /markNotificationAsRead`
+
+For example, create or update an exam with no `Authorization` header:
+
+```http
+POST {{baseUrl}}/createExam
+Content-Type: application/json
 ```
 
-For initial Admin bootstrap, first create the user through a trusted Firebase
-Authentication process and obtain its UID, then run:
-
-```sh
-node scripts/manage-role.js set <uid> admin
+```json
+{
+  "title": "Mock Exam",
+  "categoryId": "{{categoryId}}",
+  "examDate": "2027-01-15T10:00:00.000Z",
+  "durationMinutes": 30,
+  "showFinalScore": true
+}
 ```
 
-This same trusted script can provision additional Admins. No candidate-facing
-endpoint accepts roles or changes claims. Revoke Examiner permission with the
-`revoke` command; it clears the token role and returns the profile role to
-`candidate`. Affected users must sign in again or refresh their ID token. The
-backend middleware and Firestore rules enforce the verified `examiner` or
-`admin` role claim.
+`PATCH /updateExam` uses `{"examId":"{{examId}}","title":"Updated Exam"}`.
+Examiner IDs and role claims are not required or used. Notifications are
+grouped by exam, at
+`examNotifications/{examId}/notifications/{notificationId}`, with deterministic
+IDs `{sessionId}_exam_completed`, `{sessionId}_exam_expired`, and
+`{sessionId}_exam_abandoned`. They are created atomically with the terminal
+session/attempt transition.
+Legacy `examinerId` fields are omitted from exam API responses and removed
+when the exam is next updated; no bulk data migration is performed.
 
-Exam sessions now include `answeredCount`, `totalQuestions`, and
-`lastActivityAt` from creation. Answer writes update the count transactionally
-only for the first answer to a question, update activity time, and set
-`currentQuestion` from the question order. The candidate can optionally send a
-positive integer `currentQuestion` when submitting an answer to report the
-current UI position. Completion records `completedAt`; automatic expiry sets
-status to `expired` and also records `completedAt`. Candidate completion keeps
-the existing `finishedAt` field and scoring behavior.
+Retrieve notifications without a token:
 
-New HTTPS endpoints (use `Authorization: Bearer {{examinerToken}}`):
-
-- `GET {{baseUrl}}/getExamMonitoringSessions?pageSize=50&cursor=<sessionId>`
-- `GET {{baseUrl}}/getExamMonitoringSessions?examId=<examId>`
-- `GET {{baseUrl}}/getExamMonitoringSession?sessionId=<sessionId>`
-
-The list endpoint returns active sessions only, with candidate UID and name,
-exam ID and title, progress fields, timestamps, and remaining seconds. It does
-not return answers, scores, or answer keys. Pagination is limited to 100 rows.
-
-There is no frontend in this repository. For automatic dashboard refreshes,
-the Firebase Client SDK should attach `onSnapshot` to
-`collection(db, "examSessions")` with `where("status", "==", "active")` and
-`orderBy("deadline")`, using the signed-in Examiner's ID token. Add
-`where("examId", "==", examId)` for one exam. Fetch candidate display names
-from `candidates/{candidateId}` (allowed to examiners); session rules grant
-examiners read access but never answer subcollections. Observe session changes
-to receive answer counts and new sessions, and removals/status changes when a
-session finishes or expires. `remainingSeconds` should be calculated locally
-from `deadline` between snapshots.
-
-The queries need composite indexes for `status + deadline` and `status + examId
-+ deadline`; these are defined in `firestore.indexes.json`. New direct Firestore
-reads remain protected by the role claim and the existing candidate ownership
-checks. Firestore writes remain server-only.
-
-## Examiner completion notifications
-
-Notifications are stored at
-`examinerNotifications/{examinerId}/notifications/{notificationId}`. Only the
-examiner assigned by `exams/{examId}.examinerId` receives the event. Legacy
-exams without an assignment still complete, expire, or become abandoned as
-before; notification creation is skipped and logged until an authorized
-Examiner or Admin assigns one.
-
-Notifications are written in the same Firestore transaction as the successful
-session and attempt transition. IDs are deterministic per session and event:
-`{sessionId}_exam_completed`, `{sessionId}_exam_expired`, and
-`{sessionId}_exam_abandoned`. This makes retries safe and prevents duplicate
-notifications during concurrent transitions. The events are emitted only for
-successful state changes. Candidate names are included only when available.
-
-Endpoints require an Examiner/Admin Bearer ID token:
-
-- `GET {{baseUrl}}/getExaminerNotifications?pageSize=50&isRead=false&cursor=<notificationId>`
-- `PATCH {{baseUrl}}/markNotificationAsRead` with `{"notificationId":"..."}`
-
-The GET response is `{ "success": true, "notifications": [...],
-"nextCursor": "..." }`. The PATCH response is `{ "success": true,
-"notificationId": "...", "isRead": true }`; a notification outside the
-caller-owned path returns 404. Invalid read filters return 400.
-
-An Examiner is always scoped to their own UID. An Admin may optionally pass
-`examinerId` to the GET endpoint to review that examiner's notifications.
-Mark-read operates only within the caller's own notification path. The list
-supports `isRead=true|false`, newest-first ordering, and page sizes up to 100.
-
-The Flutter real-time listener uses the signed-in Examiner UID:
-
-```dart
-FirebaseFirestore.instance
-    .collection('examinerNotifications')
-    .doc(examinerUid)
-    .collection('notifications')
-    .orderBy('createdAt', descending: true)
-    .snapshots();
+```http
+GET {{baseUrl}}/getExaminerNotifications?examId={{examId}}&pageSize=50
 ```
 
-Each document includes `notificationId`, `examinerId`, `candidateId`, optional
-`candidateName`, `examId`, `sessionId`, `type`, `title`, `message`, `isRead`,
-`createdAt`, and `readAt`. Completion and expiry notifications also include
-`finalScore`, `totalQuestions`, and `timeTakenSeconds` when available. Use
-`PATCH /markNotificationAsRead` to update read state; client Firestore writes
-are denied. Firestore rules allow an Examiner to read only their own
-notifications and allow Admin reads under the existing Admin claim model.
-Candidates cannot read notifications, and all direct client writes are denied.
+The response contains `success`, `notifications`, and `nextCursor`. To mark a
+notification read, use `PATCH /markNotificationAsRead` with
+`Content-Type: application/json` and body:
+
+```json
+{"examId":"{{examId}}","notificationId":"{{notificationId}}"}
+```
+
+This returns `{"success":true,"notificationId":"...","isRead":true}`. Since
+there is no Examiner identity, any caller who knows the exam and notification
+IDs can read those notifications or mark them read. Scores and question counts
+are omitted from notifications when `showFinalScore` is disabled.
+
+Monitoring endpoints return active-session progress and candidate display
+information; the session-detail endpoint also returns submitted answers, never
+the answer key. These routes are public, so their response data is visible to
+any caller. Do not put credentials, tokens, or other authentication secrets in
+exam or session fields.
+
+For live updates, the dashboard may use unauthenticated Firestore listeners on
+active `examSessions` and on
+`examNotifications/{examId}/notifications`. Firestore rules permit unauthenticated reads of active sessions and exam
+notifications. Candidate-authenticated session reads remain owner-scoped;
+hidden-score terminal results and answer keys are not publicly readable.
+Direct writes remain denied. All exam management and notification read-status
+writes go through the public HTTPS endpoints.
+
+Exam sessions include `answeredCount`, `totalQuestions`, and `lastActivityAt`.
+Answer writes update progress transactionally. Completion records
+`completedAt`; automatic expiry sets status to `expired` and also records it.
+Candidate completion keeps the existing `finishedAt` field and scoring
+behavior. Progress changes appear in the active-session Firestore listener;
+remaining seconds can be calculated locally from `deadline`.
 
 ## Exam duration tracking
 
@@ -252,6 +276,12 @@ session detail; historical duration is not inferred. Flutter can display the
 returned seconds as minutes and seconds without using a client timer as the
 result source.
 
+`submitAnswer` is enforced at Firestore's atomic commit time. `finishExam`
+checks the deadline using server time inside an Admin SDK transaction, but the
+SDK does not expose a rule-checkable commit timestamp. In the rare case that
+transaction checks the time before the deadline but commits after it, it may
+record the session as completed rather than expired.
+
 The unread-filter endpoint query uses the composite
 `isRead + createdAt descending` index in `firestore.indexes.json`. Run unit
 checks with `npm test` from `functions/`. For isolated end-to-end checks, use
@@ -261,7 +291,7 @@ root:
 ```powershell
 $env:XDG_CONFIG_HOME = Join-Path $env:TEMP 'codex-firebase-cli-config'
 firebase emulators:start --config firebase.test.json `
-  --only auth,firestore,functions `
+  --only auth,firestore,functions,pubsub `
   --project demo-driving-theory-notifications
 ```
 
@@ -272,21 +302,3 @@ and attaches Firestore `onSnapshot` listeners for creation and read updates.
 It does not contact production Firebase. Never use production credentials for
 this local flow.
 
-## Examiner assignment for exams
-
-Each newly created exam must include an `examinerId` containing the assigned
-user's Firebase Authentication UID. `POST /createExam` and `PATCH /updateExam`
-require a Bearer ID token whose verified custom claim is `examiner` or `admin`.
-The backend also loads the target UID from Firebase Authentication and accepts
-it only when its trusted custom claim is `examiner` or `admin`; role values in
-the request or Firestore profile are ignored. Candidates cannot create exams
-or assign/change the responsible Examiner. On update, omitting `examinerId`
-leaves the current assignment untouched.
-
-`GET /getExams` returns `examinerId` for assigned exams. Existing exam
-documents without the field are left unchanged, remain retrievable, and can be
-updated without changing unrelated exam data. There is no automatic migration
-or backfill: an authorized Examiner or Admin must assign each legacy exam via
-`PATCH /updateExam` after deciding the responsible person.
-
-Run the assignment validation unit tests with `npm test` from `functions/`.
