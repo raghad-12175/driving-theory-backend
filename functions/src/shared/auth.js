@@ -64,7 +64,7 @@ function withCandidate(handler) {
     }
 
     request.candidate = profile.data();
-    return handler(request, response);
+    return await handler(request, response);
   });
 }
 
