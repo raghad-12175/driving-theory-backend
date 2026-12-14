@@ -26,6 +26,7 @@ exports.getCurrentCandidate = candidateHandlers.getCurrentCandidate;
 exports.createCategory = categoryHandlers.createCategory;
 exports.getCategories = categoryHandlers.getCategories;
 exports.deleteCategory = categoryHandlers.deleteCategory;
+exports.updateCategory = categoryHandlers.updateCategory;
 
 exports.createExam = examHandlers.createExam;
 exports.getExams = examHandlers.getExams;

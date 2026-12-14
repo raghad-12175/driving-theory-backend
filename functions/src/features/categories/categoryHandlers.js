@@ -122,5 +122,49 @@ const deleteCategory = onRequest(async (request, response) => {
     });
   }
 });
+const updateCategory = onRequest(async (request, response) => {
+  if (request.method !== "PUT") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use PUT.",
+    });
+  }
 
-module.exports = {createCategory, getCategories, deleteCategory};
+  try {
+    const categoryId = request.query.categoryId;
+    const {name, imageUrl} = request.body;
+
+    if (!categoryId || typeof name !== "string" || !name.trim()) {
+      return response.status(400).json({
+        success: false,
+        message: "Category ID and name are required.",
+      });
+    }
+
+    const categoryRef = db.collection("categories").doc(categoryId);
+
+    if (!(await categoryRef.get()).exists) {
+      return response.status(404).json({
+        success: false,
+        message: "Category not found.",
+      });
+    }
+
+    const changes = {name: name.trim()};
+    if (typeof imageUrl === "string") changes.imageUrl = imageUrl;
+    await categoryRef.update(changes);
+
+    return response.status(200).json({
+      success: true,
+      message: "Category updated successfully.",
+    });
+  } catch (error) {
+    console.error("Update Category Error:", error);
+    return response.status(500).json({
+      success: false,
+      message: "Something went wrong while updating the category.",
+    });
+  }
+});
+
+module.exports = {createCategory, getCategories, deleteCategory, updateCategory};
