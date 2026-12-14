@@ -156,5 +156,54 @@ const markNotificationAsRead = onRequest(async (request, response) => {
     });
   }
 });
+const getAllExaminerNotifications = onRequest(async (request, response) => {
+  if (request.method !== "GET") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use GET.",
+    });
+  }
+  const readFilter = request.query.isRead;
+  if (readFilter !== undefined &&
+      readFilter !== "true" && readFilter !== "false") {
+    return response.status(400).json({
+      success: false,
+      message: "isRead must be true or false.",
+    });
+  }
+  const limit = Math.min(100, Math.max(1,
+      Number.parseInt(request.query.limit, 10) || 50));
 
-module.exports = {getExaminerNotifications, markNotificationAsRead};
+  try {
+    const examsSnap = await db.collection("exams").get();
+    const perExam = await Promise.all(examsSnap.docs.map(async (exam) => {
+      let query = notificationsCollection(exam.id);
+      if (readFilter !== undefined) {
+        query = query.where("isRead", "==", readFilter === "true");
+      }
+      const snap = await query.orderBy("createdAt", "desc")
+          .limit(limit).get();
+      return snap.docs.map((doc) => ({
+        ...serializeNotification(doc),
+        examTitle: exam.data().title,
+      }));
+    }));
+
+    const notifications = perExam.flat()
+        .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""))
+        .slice(0, limit);
+
+    return response.status(200).json({
+      success: true,
+      count: notifications.length,
+      notifications,
+    });
+  } catch (error) {
+    console.error("Get All Notifications Error:", error);
+    return response.status(500).json({
+      success: false,
+      message: "Unable to retrieve notifications.",
+    });
+  }
+});
+module.exports = {getExaminerNotifications, markNotificationAsRead,getAllExaminerNotifications};

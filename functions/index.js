@@ -50,4 +50,6 @@ exports.getExaminerNotifications =
   notificationHandlers.getExaminerNotifications;
 exports.markNotificationAsRead =
   notificationHandlers.markNotificationAsRead;
+  exports.getAllExaminerNotifications =
+  notificationHandlers.getAllExaminerNotifications;
 exports.autoFinishExpiredExams = sessionHandlers.autoFinishExpiredExams;
