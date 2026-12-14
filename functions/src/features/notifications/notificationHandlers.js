@@ -186,6 +186,7 @@ const getAllExaminerNotifications = onRequest(async (request, response) => {
       return snap.docs.map((doc) => ({
         ...serializeNotification(doc),
         examTitle: exam.data().title,
+          examId: exam.id,
       }));
     }));
 
