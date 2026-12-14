@@ -169,14 +169,20 @@ const getExams = onRequest(async (request, response) => {
       query = query.where("examDate", ">=", dateRange.start)
           .where("examDate", "<", dateRange.end);
     }
+const snapshot = await query.get();
 
-    const snapshot = await query.get();
+const exams = await Promise.all(snapshot.docs.map(async (doc) => {
+  const data = doc.data();
+  delete data.examinerId;
 
-    const exams = snapshot.docs.map((doc) => {
-      const data = doc.data();
-      delete data.examinerId;
-      return {id: doc.id, ...data};
-    });
+  const countSnap = await doc.ref.collection("questions").count().get();
+
+  return {
+    id: doc.id,
+    ...data,
+    questionCount: countSnap.data().count,
+  };
+}));
 
     return response.status(200).json({
       success: true,

@@ -182,5 +182,62 @@ const deleteQuestion = onRequest(async (request, response) => {
     });
   }
 });
+const getQuestionsWithAnswers = onRequest(async (request, response) => {
+  if (request.method !== "GET") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use GET.",
+    });
+  }
 
-module.exports = {addQuestion, getQuestions, deleteQuestion};
+  try {
+    const {examId} = request.query;
+
+    if (!examId) {
+      return response.status(400).json({
+        success: false,
+        message: "Exam ID is required.",
+      });
+    }
+
+    const examRef = db.collection("exams").doc(examId);
+    const examDoc = await examRef.get();
+
+    if (!examDoc.exists) {
+      return response.status(404).json({
+        success: false,
+        message: "Exam not found.",
+      });
+    }
+
+    const [questionsSnap, answersSnap] = await Promise.all([
+      examRef.collection("questions").orderBy("order").get(),
+      examRef.collection("answerKeys").get(),
+    ]);
+
+    const answers = {};
+    answersSnap.docs.forEach((doc) => {
+      answers[doc.id] = doc.data().correctAnswer;
+    });
+
+    const questions = questionsSnap.docs.map((doc) => ({
+      id: doc.id,
+      questionText: doc.data().questionText,
+      order: doc.data().order,
+      correctAnswer: answers[doc.id],
+    }));
+
+    return response.status(200).json({
+      success: true,
+      count: questions.length,
+      questions: questions,
+    });
+  } catch (error) {
+    console.error("Get Questions With Answers Error:", error);
+    return response.status(500).json({
+      success: false,
+      message: "Something went wrong while getting questions.",
+    });
+  }
+});
+module.exports = {addQuestion, getQuestions, deleteQuestion, getQuestionsWithAnswers};
