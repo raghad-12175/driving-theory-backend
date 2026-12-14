@@ -34,6 +34,7 @@ exports.deleteExam = examHandlers.deleteExam;
 
 exports.addQuestion = questionHandlers.addQuestion;
 exports.getQuestions = questionHandlers.getQuestions;
+exports.updateQuestion = questionHandlers.updateQuestion;
 exports.deleteQuestion = questionHandlers.deleteQuestion;
 exports.getQuestionsWithAnswers = questionHandlers.getQuestionsWithAnswers;
 

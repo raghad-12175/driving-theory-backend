@@ -240,4 +240,128 @@ const getQuestionsWithAnswers = onRequest(async (request, response) => {
     });
   }
 });
-module.exports = {addQuestion, getQuestions, deleteQuestion, getQuestionsWithAnswers};
+
+const updateQuestion = onRequest(async (request, response) => {
+  if (request.method !== "PATCH") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use PATCH.",
+    });
+  }
+
+  try {
+    const {
+      examId,
+      questionId,
+      questionText,
+      correctAnswer,
+      order,
+    } = request.body || {};
+
+    // Validate IDs
+    if (
+      typeof examId !== "string" ||
+      !examId.trim() ||
+      examId.includes("/") ||
+      typeof questionId !== "string" ||
+      !questionId.trim() ||
+      questionId.includes("/")
+    ) {
+      return response.status(400).json({
+        success: false,
+        message: "Valid Exam ID and Question ID are required.",
+      });
+    }
+
+    // Validate question text
+    if (
+      typeof questionText !== "string" ||
+      !questionText.trim()
+    ) {
+      return response.status(400).json({
+        success: false,
+        message: "Question text is required.",
+      });
+    }
+
+    // Validate correct answer
+    if (typeof correctAnswer !== "boolean") {
+      return response.status(400).json({
+        success: false,
+        message: "Correct answer must be true or false.",
+      });
+    }
+
+    // Validate order
+    if (!Number.isInteger(order) || order < 1) {
+      return response.status(400).json({
+        success: false,
+        message: "Order must be a positive integer.",
+      });
+    }
+
+    const examRef = db.collection("exams").doc(examId);
+    const questionRef = examRef
+        .collection("questions")
+        .doc(questionId);
+
+    const answerRef = examRef
+        .collection("answerKeys")
+        .doc(questionId);
+
+    const result = await db.runTransaction(async (transaction) => {
+      const examDoc = await transaction.get(examRef);
+      const questionDoc = await transaction.get(questionRef);
+
+      if (!examDoc.exists) {
+        return "EXAM_NOT_FOUND";
+      }
+
+      if (!questionDoc.exists) {
+        return "QUESTION_NOT_FOUND";
+      }
+
+      transaction.update(questionRef, {
+        questionText: questionText.trim(),
+        order: order,
+      });
+
+      transaction.set(
+          answerRef,
+          {correctAnswer: correctAnswer},
+          {merge: true},
+      );
+
+      return "SUCCESS";
+    });
+
+    if (result === "EXAM_NOT_FOUND") {
+      return response.status(404).json({
+        success: false,
+        message: "Exam not found.",
+      });
+    }
+
+    if (result === "QUESTION_NOT_FOUND") {
+      return response.status(404).json({
+        success: false,
+        message: "Question not found.",
+      });
+    }
+
+    return response.status(200).json({
+      success: true,
+      message: "Question updated successfully.",
+      questionId: questionId,
+    });
+  } catch (error) {
+    console.error("Update Question Error:", error);
+
+    return response.status(500).json({
+      success: false,
+      message: "Something went wrong while updating the question.",
+    });
+  }
+});
+
+module.exports = {addQuestion, getQuestions, deleteQuestion, getQuestionsWithAnswers,updateQuestion};
