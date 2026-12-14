@@ -1059,6 +1059,143 @@ const autoFinishExpiredExams = onSchedule("every 1 minutes", async () => {
     console.error("Auto Finish Error:", error);
   }
 });
+const getCandidateExams = onRequest(withCandidate(async (request, response) => {
+  if (request.method !== "GET") {
+    return response.status(405).json({
+      success: false,
+      message: "Method not allowed. Use GET.",
+    });
+  }
+
+  try {
+    const candidateId = request.auth.uid;
+
+    // Get all exams and this candidate's attempts.
+    const [examsSnapshot, attemptsSnapshot, sessionsSnapshot] =
+      await Promise.all([
+        db.collection("exams").get(),
+        db.collection("examAttempts")
+            .where("candidateId", "==", candidateId)
+            .get(),
+        db.collection("examSessions")
+            .where("candidateId", "==", candidateId)
+            .get(),
+      ]);
+
+    // Map attempts by exam ID.
+    const attemptsByExam = new Map(
+        attemptsSnapshot.docs.map((doc) => {
+          const attempt = doc.data();
+          return [attempt.examId, {
+            ...attempt,
+            ref: doc.ref,
+          }];
+        }),
+    );
+
+    // Map active sessions by exam ID.
+    const activeSessions = new Map();
+
+    for (const doc of sessionsSnapshot.docs) {
+      const session = doc.data();
+
+      if (session.status === "active") {
+        activeSessions.set(session.examId, {
+          id: doc.id,
+          ...session,
+        });
+      }
+    }
+
+    const exams = await Promise.all(
+        examsSnapshot.docs.map(async (doc) => {
+          const data = doc.data();
+          const examId = doc.id;
+
+
+          let attempt = attemptsByExam.get(examId);
+          let candidateStatus = attempt ? attempt.status : "available";
+          let session = activeSessions.get(examId) || null;
+
+          // Handle inconsistent attempt/session records safely.
+          if (!attempt && session) {
+            candidateStatus = "unavailable";
+          } else if (attempt && attempt.status === "inProgress" && !session) {
+            candidateStatus = "unavailable";
+          }
+
+          // Automatically expire an overdue active session.
+          if (
+            candidateStatus === "inProgress" &&
+  session &&
+  session.deadline &&
+  Timestamp.now().toMillis() >= session.deadline.toMillis()
+          ) {
+            await expireSession(
+                db.collection("examSessions").doc(session.id),
+            );
+
+            const updatedAttempt = await db.collection("examAttempts")
+                .doc(`${examId}_${candidateId}`)
+                .get();
+
+            attempt = updatedAttempt.exists ?
+    updatedAttempt.data() : attempt;
+
+            candidateStatus = attempt.status;
+            session = null;
+          }
+
+          // Never allow unknown attempt statuses to become available.
+          if (
+            attempt &&
+  !["inProgress", "completed", "abandoned", "expired"]
+      .includes(attempt.status)
+          ) {
+            candidateStatus = "unavailable";
+          }
+
+
+          const questionCount = await doc.ref
+              .collection("questions").count().get();
+
+          const result = {
+            id: examId,
+            ...data,
+            questionCount: questionCount.data().count,
+            candidateStatus,
+            available: candidateStatus === "available",
+          };
+
+          // Return session details only when the candidate has an
+          // ongoing attempt, so Flutter can resume it.
+          if (candidateStatus === "inProgress" && session) {
+            result.session = {
+              sessionId: session.id,
+              currentQuestion: session.currentQuestion || 1,
+              deadline: session.deadline ?
+                session.deadline.toDate().toISOString() : null,
+            };
+          }
+
+          return result;
+        }),
+    );
+
+    return response.status(200).json({
+      success: true,
+      count: exams.length,
+      exams,
+    });
+  } catch (error) {
+    console.error("Get Candidate Exams Error:", error);
+
+    return response.status(500).json({
+      success: false,
+      message: "Something went wrong while getting candidate exams.",
+    });
+  }
+}));
 
 module.exports = {
   startExam,
@@ -1066,6 +1203,7 @@ module.exports = {
   finishExam,
   leaveExam,
   getMyExamResult,
+  getCandidateExams,
   getExamMonitoringSessions,
   getExamMonitoringSession,
   autoFinishExpiredExams,
