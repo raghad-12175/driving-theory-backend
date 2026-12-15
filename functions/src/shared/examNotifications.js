@@ -39,14 +39,17 @@ function notificationData(values) {
     timeTakenSeconds,
   } = values;
   const labels = {
+    exam_started: "Exam started",
     exam_completed: "Exam completed",
     exam_expired: "Exam expired",
     exam_abandoned: "Exam abandoned",
   };
   const title = labels[type];
-  const message = candidateName ?
-    `${candidateName} ${title.toLowerCase()}.` :
-    `A candidate ${title.toLowerCase()}.`;
+  const message = type === "exam_started" ?
+    `${candidateName || "A candidate"} started the exam.` :
+    candidateName ?
+      `${candidateName} ${title.toLowerCase()}.` :
+      `A candidate ${title.toLowerCase()}.`;
   const result = {
     notificationId,
     candidateId,

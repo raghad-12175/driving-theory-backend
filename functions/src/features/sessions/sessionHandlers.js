@@ -106,6 +106,19 @@ const startExam = onRequest(withCandidate(async (request, response) => {
         lastActivityAt: FieldValue.serverTimestamp(),
       });
 
+      const startedNotification = notificationReference(
+          db, validatedExamId, sessionRef.id, "exam_started");
+      if (startedNotification) {
+        transaction.create(startedNotification, notificationData({
+          notificationId: startedNotification.id,
+          candidateId,
+          candidateName: request.candidate && request.candidate.name,
+          examId: validatedExamId,
+          sessionId: sessionRef.id,
+          type: "exam_started",
+        }));
+      }
+
       return {
         sessionId: sessionRef.id,
         deadline: deadline.toISOString(),
@@ -894,7 +907,7 @@ function monitoringSession(sessionId, session, candidate, exam) {
     candidate: {uid: session.candidateId, name: candidate.name || null},
     exam: {id: session.examId, title: exam.title || null},
     status: session.status,
-    score: session.scoreVisible === true ? session.score : undefined,
+    score: Number.isInteger(session.score) ? session.score : null,
     terminationReason: session.terminationReason ||
       session.finishReason || null,
     currentQuestion: session.currentQuestion || 1,
@@ -904,8 +917,8 @@ function monitoringSession(sessionId, session, candidate, exam) {
       session.timeTakenSeconds : null,
     startedAt: session.startedAt && session.startedAt.toDate().toISOString(),
     deadline: deadline && deadline.toISOString(),
-    remainingSeconds: deadline ? Math.max(0,
-        Math.ceil((deadline.getTime() - Date.now()) / 1000)) : 0,
+    remainingSeconds: deadline && session.status === "active" ?
+      Math.max(0, Math.ceil((deadline.getTime() - Date.now()) / 1000)) : 0,
     lastActivityAt: session.lastActivityAt &&
       session.lastActivityAt.toDate().toISOString(),
     completedAt: session.completedAt &&
@@ -923,40 +936,36 @@ const getExamMonitoringSessions = onRequest(async (request, response) => {
     });
   }
   try {
-    const pageSize = Math.min(100, Math.max(1,
-        Number.parseInt(request.query.pageSize, 10) || 50));
     const examId = request.query.examId;
-    let query = db.collection("examSessions")
-        .where("status", "==", "active");
+    let query = db.collection("examSessions");
     if (examId) query = query.where("examId", "==", examId);
-    query = query.orderBy("deadline").limit(pageSize);
-    if (request.query.cursor) {
-      const cursor = await db.collection("examSessions")
-          .doc(request.query.cursor).get();
-      if (!cursor.exists) {
-        return response.status(400).json({
-          success: false,
-          message: "Invalid pagination cursor.",
-        });
-      }
-      query = query.startAfter(cursor);
-    }
     const snapshot = await query.get();
-    const sessions = await Promise.all(snapshot.docs.map(async (doc) => {
+
+    const millis = (d) => (d.startedAt ? d.startedAt.toMillis() : 0);
+    const docs = snapshot.docs
+        .sort((a, b) => millis(b.data()) - millis(a.data()))
+        .slice(0, 100);
+
+    const examCache = new Map();
+    const sessions = await Promise.all(docs.map(async (doc) => {
       const data = doc.data();
+      if (!examCache.has(data.examId)) {
+        examCache.set(data.examId,
+            db.collection("exams").doc(data.examId).get());
+      }
       const [candidateDoc, examDoc] = await Promise.all([
         db.collection("candidates").doc(data.candidateId).get(),
-        db.collection("exams").doc(data.examId).get(),
+        examCache.get(data.examId),
       ]);
       return monitoringSession(doc.id, data,
-              candidateDoc.exists ? candidateDoc.data() : {},
-              examDoc.exists ? examDoc.data() : {});
+          candidateDoc.exists ? candidateDoc.data() : {},
+          examDoc.exists ? examDoc.data() : {});
     }));
+
     return response.status(200).json({
       success: true,
       sessions,
-      nextCursor: snapshot.size === pageSize ?
-            snapshot.docs[snapshot.docs.length - 1].id : null,
+      nextCursor: null,
     });
   } catch (error) {
     console.error("Get Exam Monitoring Sessions Error:", error);
@@ -965,29 +974,46 @@ const getExamMonitoringSessions = onRequest(async (request, response) => {
       message: "Unable to retrieve monitoring sessions.",
     });
   }
-},
-);
+});
+
 /**
- * Get answers for a monitoring session, ordered by submission time.
+ * Get detailed answers for a monitoring session, in question order.
  * @param {Object} sessionRef Firestore session reference.
- * @return {Promise<Array<Object>>} Ordered answer records.
+ * @param {Object} examRef Firestore exam reference.
+ * @return {Promise<Array<Object>>} One record per exam question.
  */
-async function getMonitoringAnswers(sessionRef) {
-  const snapshot = await sessionRef.collection("answers")
-      .orderBy("answeredAt")
-      .get();
+async function getMonitoringAnswers(sessionRef, examRef) {
+  const [answersSnap, questionsSnap, keysSnap] = await Promise.all([
+    sessionRef.collection("answers").get(),
+    examRef.collection("questions").orderBy("order").get(),
+    examRef.collection("answerKeys").get(),
+  ]);
 
-  return snapshot.docs.map((doc) => {
-    const data = doc.data();
+  const given = new Map();
+  answersSnap.docs.forEach((doc) => given.set(doc.id, doc.data()));
+  const keys = new Map();
+  keysSnap.docs.forEach((doc) =>
+    keys.set(doc.id, doc.data().correctAnswer));
 
+  return questionsSnap.docs.map((doc) => {
+    const q = doc.data();
+    const a = given.get(doc.id);
+    const correct = keys.has(doc.id) ? keys.get(doc.id) : null;
+    const answer = a && typeof a.answer === "boolean" ? a.answer : null;
     return {
       questionId: doc.id,
-      answer: data.answer,
-      answeredAt: data.answeredAt ?
-        data.answeredAt.toDate().toISOString() : null,
+      order: q.order,
+      questionText: q.questionText,
+      answer,
+      correctAnswer: correct,
+      isCorrect: answer !== null && correct !== null ?
+        answer === correct : null,
+      answeredAt: a && a.answeredAt ?
+        a.answeredAt.toDate().toISOString() : null,
     };
   });
 }
+
 const getExamMonitoringSession = onRequest(async (request, response) => {
   if (request.method !== "GET") {
     return response.status(405).json({
@@ -1015,7 +1041,8 @@ const getExamMonitoringSession = onRequest(async (request, response) => {
     const [candidateDoc, examDoc, answers] = await Promise.all([
       db.collection("candidates").doc(session.candidateId).get(),
       db.collection("exams").doc(session.examId).get(),
-      getMonitoringAnswers(sessionDoc.ref),
+      getMonitoringAnswers(sessionDoc.ref,
+          db.collection("exams").doc(session.examId)),
     ]);
     return response.status(200).json({
       success: true,
@@ -1023,8 +1050,8 @@ const getExamMonitoringSession = onRequest(async (request, response) => {
         ...monitoringSession(
             sessionDoc.id,
             session,
-        candidateDoc.exists ? candidateDoc.data() : {},
-        examDoc.exists ? examDoc.data() : {},
+            candidateDoc.exists ? candidateDoc.data() : {},
+            examDoc.exists ? examDoc.data() : {},
         ),
         answers,
       },
@@ -1036,8 +1063,7 @@ const getExamMonitoringSession = onRequest(async (request, response) => {
       message: "Unable to retrieve monitoring session.",
     });
   }
-},
-);
+});
 
 const autoFinishExpiredExams = onSchedule("every 1 minutes", async () => {
   try {
@@ -1059,6 +1085,7 @@ const autoFinishExpiredExams = onSchedule("every 1 minutes", async () => {
     console.error("Auto Finish Error:", error);
   }
 });
+
 const getCandidateExams = onRequest(withCandidate(async (request, response) => {
   if (request.method !== "GET") {
     return response.status(405).json({
@@ -1112,7 +1139,6 @@ const getCandidateExams = onRequest(withCandidate(async (request, response) => {
           const data = doc.data();
           const examId = doc.id;
 
-
           let attempt = attemptsByExam.get(examId);
           let candidateStatus = attempt ? attempt.status : "available";
           let session = activeSessions.get(examId) || null;
@@ -1127,9 +1153,9 @@ const getCandidateExams = onRequest(withCandidate(async (request, response) => {
           // Automatically expire an overdue active session.
           if (
             candidateStatus === "inProgress" &&
-  session &&
-  session.deadline &&
-  Timestamp.now().toMillis() >= session.deadline.toMillis()
+            session &&
+            session.deadline &&
+            Timestamp.now().toMillis() >= session.deadline.toMillis()
           ) {
             await expireSession(
                 db.collection("examSessions").doc(session.id),
@@ -1140,7 +1166,7 @@ const getCandidateExams = onRequest(withCandidate(async (request, response) => {
                 .get();
 
             attempt = updatedAttempt.exists ?
-    updatedAttempt.data() : attempt;
+              updatedAttempt.data() : attempt;
 
             candidateStatus = attempt.status;
             session = null;
@@ -1149,12 +1175,11 @@ const getCandidateExams = onRequest(withCandidate(async (request, response) => {
           // Never allow unknown attempt statuses to become available.
           if (
             attempt &&
-  !["inProgress", "completed", "abandoned", "expired"]
-      .includes(attempt.status)
+            !["inProgress", "completed", "abandoned", "expired"]
+                .includes(attempt.status)
           ) {
             candidateStatus = "unavailable";
           }
-
 
           const questionCount = await doc.ref
               .collection("questions").count().get();
